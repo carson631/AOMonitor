@@ -3,6 +3,7 @@
 #include "waveformglwidget.h"
 #include "frameparser.h"
 #include "tcpclient.h"
+#include "mqttclient.h"
 
 #include <QSerialPortInfo>
 #include <QSqlDatabase>
@@ -21,6 +22,14 @@
 #include <QMargins>
 #include <QPen>
 #include <QStyle>
+#include <QGroupBox>
+#include <QLineEdit>
+#include <QSpinBox>
+#include <QPushButton>
+#include <QLabel>
+#include <QBoxLayout>
+#include <QJsonDocument>
+#include <QJsonObject>
 
 #include <cstdio>
 
@@ -140,6 +149,9 @@ MainWindow::MainWindow(QWidget *parent)
     connect(ui->sourceBox, &QComboBox::currentIndexChanged,
             this, &MainWindow::setSourceUi);
     setSourceUi(0);                                     // 启动时按默认项摆好两组控件
+
+    // IoT 上报：MQTT 网关卡片（代码构建，插在设备卡片与波形卡片之间）
+    initMqttCard();
 
     // 自测模式（无人值守验证）：AO_AUTO_TCP=host:port 启动后自动连 TCP 数据源，
     // 用于与 AOSimulator 做端到端联调（AO_SELFTEST 仍可叠加）
@@ -448,6 +460,139 @@ void MainWindow::on_tcpButton_clicked()
     m_tcp->connectTo(host, static_cast<quint16>(ui->portSpin->value()));
 }
 
+// ---------- IoT 上报：MQTT 网关 ----------
+//
+// 方向与数据源相反：串口/TCP 是"入口"（收 STM32 的帧），MQTT 是"出口"（把帧发出去）。
+//   主题    ao/gateway/light  payload = {"ts":...,"ao":NNNN}  QoS1
+//   在线状态 ao/gateway/status "online"/"offline"（retain），offline 由遗嘱代发
+//   离线时 publish() 自动进缓存（上限 500），CONNACK 后按序补发（转 QoS1）
+void MainWindow::initMqttCard()
+{
+    m_mqtt = new MqttClient(this);
+    m_mqtt->setClientId(QStringLiteral("aomonitor-gateway"));
+    m_mqtt->setKeepAlive(10);           // 心跳 10s，broker ~15s 判死，遗嘱演示不用干等
+
+    MqttWill will;
+    will.topic   = QStringLiteral("ao/gateway/status");
+    will.payload = QByteArrayLiteral("offline");
+    will.qos     = 1;
+    will.retain  = true;                // retain 的遗嘱：订阅者晚上线也能看到"网关是离线的"
+    m_mqtt->setWill(will);
+
+    connect(m_mqtt, &MqttClient::connected, this, [this](const QString &peer) {
+        // 上线即宣告（retain 覆盖掉遗嘱留下的 offline）
+        m_mqtt->publish(QStringLiteral("ao/gateway/status"),
+                        QByteArrayLiteral("online"), 1, true);
+        ui->statusbar->showMessage(
+            QStringLiteral("MQTT 已连接 %1 · 遗嘱已挂载 · 离线缓存 %2 条将补发")
+                .arg(peer).arg(m_mqtt->offlineCount()), 5000);
+        updateMqttLabel();
+    });
+    connect(m_mqtt, &MqttClient::disconnected, this, [this]() {
+        ui->statusbar->showMessage(
+            QStringLiteral("MQTT 断开：后续数据进离线缓存，重连后自动补发"), 4000);
+        updateMqttLabel();
+    });
+    connect(m_mqtt, &MqttClient::published, this, [this](const QString &) {
+        ++m_mqttPublished;              // broker PUBACK 确认过才算数
+        updateMqttLabel();
+    });
+    connect(m_mqtt, &MqttClient::errorOccurred, this, [this](const QString &why) {
+        ui->statusbar->showMessage(QStringLiteral("MQTT：%1").arg(why), 6000);
+        updateMqttLabel();
+    });
+
+    // 状态行 1s 刷新：缓存水位/在途/重发都是动态值，逐帧 setText 太浪费
+    m_mqttLabelTimer = new QTimer(this);
+    m_mqttLabelTimer->setInterval(1000);
+    connect(m_mqttLabelTimer, &QTimer::timeout, this, &MainWindow::updateMqttLabel);
+    m_mqttLabelTimer->start();
+
+    m_mqttCard = new QGroupBox(QStringLiteral("IoT 上报 · MQTT"), this);
+    auto *row = new QHBoxLayout();
+    auto *hostLabel = new QLabel(QStringLiteral("Broker"), m_mqttCard);
+    row->addWidget(hostLabel);
+
+    m_mqttHost = new QLineEdit(QStringLiteral("192.168.5.50"), m_mqttCard);
+    m_mqttHost->setObjectName(QStringLiteral("mqttHostEdit"));
+    m_mqttHost->setToolTip(QStringLiteral("Mosquitto / EMQX 等 broker 地址"));
+    row->addWidget(m_mqttHost, 2);
+
+    m_mqttPort = new QSpinBox(m_mqttCard);
+    m_mqttPort->setObjectName(QStringLiteral("mqttPortSpin"));
+    m_mqttPort->setRange(1, 65535);
+    m_mqttPort->setValue(1883);
+    row->addWidget(m_mqttPort, 1);
+
+    m_mqttButton = new QPushButton(QStringLiteral("连接 Broker"), m_mqttCard);
+    m_mqttButton->setObjectName(QStringLiteral("mqttButton"));
+    connect(m_mqttButton, &QPushButton::clicked, this, &MainWindow::on_mqttButton_clicked);
+    row->addWidget(m_mqttButton);
+
+    auto *col = new QVBoxLayout(m_mqttCard);
+    col->setSpacing(4);
+    col->addLayout(row);
+    m_mqttStatus = new QLabel(m_mqttCard);
+    m_mqttStatus->setObjectName(QStringLiteral("mqttStatus"));
+    col->addWidget(m_mqttStatus);
+    m_mqttCard->setToolTip(QStringLiteral(
+        "主题 ao/gateway/light · QoS1 · 离线缓存 500 条 · 遗嘱 ao/gateway/status = offline"));
+
+    // mainLayout：0=标题行 1=设备卡片 2=波形区 3=数据区 → 插在波形区前面
+    ui->mainLayout->insertWidget(2, m_mqttCard);
+    updateMqttLabel();
+
+    // 无人值守联调：AO_MQTT=host:port 启动即连 broker
+    const QString autoMqtt = qEnvironmentVariable("AO_MQTT");
+    if (!autoMqtt.isEmpty()) {
+        const int colon = autoMqtt.lastIndexOf(QLatin1Char(':'));
+        const QString host = colon > 0 ? autoMqtt.left(colon) : autoMqtt;
+        const quint16 port = colon > 0 ? autoMqtt.mid(colon + 1).toUShort() : 1883;
+        m_mqttHost->setText(host);
+        m_mqttPort->setValue(port);
+        QTimer::singleShot(800, this, [this, host, port]() {
+            m_mqtt->connectTo(host, port);
+        });
+    }
+}
+
+void MainWindow::on_mqttButton_clicked()
+{
+    if (m_mqtt->isConnected()) {        // 已连接 → 这次点击是"断开"
+        m_mqtt->disconnectFromHost();
+        return;
+    }
+
+    const QString host = m_mqttHost->text().trimmed();
+    if (host.isEmpty()) {
+        ui->statusbar->showMessage(QStringLiteral("请先填写 Broker 地址"), 3000);
+        return;
+    }
+    ui->statusbar->showMessage(
+        QStringLiteral("正在连接 MQTT %1:%2 …").arg(host).arg(m_mqttPort->value()), 5000);
+    m_mqtt->connectTo(host, static_cast<quint16>(m_mqttPort->value()));
+}
+
+void MainWindow::updateMqttLabel()
+{
+    if (!m_mqttStatus)
+        return;
+    if (m_mqtt->isConnected()) {
+        m_mqttStatus->setText(QStringLiteral(
+            "已连接 %1 · 已确认 %2 · 在途 %3 · 主题 ao/gateway/light")
+            .arg(m_mqtt->peer()).arg(m_mqttPublished)
+            .arg(m_mqtt->inflightCount()));
+    } else if (!m_mqtt->peer().isEmpty()) {
+        m_mqttStatus->setText(QStringLiteral(
+            "离线（自动重连中）· 缓存 %1 条 · 丢弃 %2 · 补发 %3")
+            .arg(m_mqtt->offlineCount()).arg(m_mqtt->droppedTotal())
+            .arg(m_mqtt->retransTotal()));
+    } else {
+        m_mqttStatus->setText(QStringLiteral(
+            "未连接 · QoS1 · 离线缓存 500 · 遗嘱 ao/gateway/status"));
+    }
+}
+
 // ---------- 主动查询一帧 ----------
 
 void MainWindow::on_searchButton_clicked()
@@ -489,6 +634,17 @@ void MainWindow::onFrameParsed(qint64 value)
         insertRecord(value);
         ui->AONumber_2->setText(FrameParser::formatValue(value));
     }
+
+    // ---- IoT 上行：每帧一条 MQTT 消息（离线时自动进缓存，重连补发）----
+    if (m_mqtt) {
+        QJsonObject obj;
+        obj.insert(QStringLiteral("ts"),
+                   QDateTime::currentDateTime().toString(Qt::ISODateWithMs));
+        obj.insert(QStringLiteral("ao"), double(value));
+        m_mqtt->publish(QStringLiteral("ao/gateway/light"),
+                        QJsonDocument(obj).toJson(QJsonDocument::Compact), 1);
+    }
+
     addSample(value);                                   // 同一份数据喂给两个波形控件
 }
 

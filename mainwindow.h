@@ -17,6 +17,12 @@ class WaveformGLWidget;
 class QTimer;
 class FrameParser;
 class TcpClient;
+class MqttClient;
+class QGroupBox;
+class QLineEdit;
+class QSpinBox;
+class QPushButton;
+class QLabel;
 
 class MainWindow : public QMainWindow
 {
@@ -38,6 +44,7 @@ private slots:
     void on_clearButton_clicked();      // 清空数据库
     void on_stressButton_clicked();     // 压测开关：合成数据灌给两边，放大性能差异
     void on_tcpButton_clicked();        // 连接/断开 TCP 数据源（二次点击为断开）
+    void on_mqttButton_clicked();       // 连接/断开 MQTT Broker（二次点击为断开）
     void onReadyRead();                 // 收到字节 → 喂给 FrameParser 切帧
     void onFrameParsed(qint64 value);   // FrameParser 切出一帧 → 显示/入库/喂波形
 
@@ -50,6 +57,8 @@ private:
     void updatePerfLabel();             // 刷新两侧卡片的帧率/耗时文字
     void setConnectionUi(bool connected, const QString &detail);   // 状态胶囊 + 打开按钮联动
     void setSourceUi(int index);        // 数据源切换：串口组 / TCP 组互斥启停
+    void initMqttCard();                // 创建 IoT 上报卡片（MQTT 网关，代码构建不进 .ui）
+    void updateMqttLabel();             // 刷新 MQTT 状态行：在线/离线/缓存水位/补发计数
 
     Ui::MainWindow *ui;
     QSerialPort *m_serial = nullptr;    // 以 this 为父对象，窗口析构自动回收
@@ -68,6 +77,16 @@ private:
     int     m_stressLevel = 0;          // 0 关 / 1 低 / 2 中 / 3 高
     int     m_stressBatch = 0;          // 每次定时器触发灌多少点
     qint64  m_stressSeq   = 0;
+
+    // ---- IoT 上报：MQTT 网关（与串口/TCP 数据源方向相反，是"出口"）----
+    MqttClient  *m_mqtt         = nullptr;
+    QGroupBox   *m_mqttCard     = nullptr;
+    QLineEdit   *m_mqttHost     = nullptr;
+    QSpinBox    *m_mqttPort     = nullptr;
+    QPushButton *m_mqttButton   = nullptr;
+    QLabel      *m_mqttStatus   = nullptr;
+    QTimer      *m_mqttLabelTimer = nullptr;   // 状态行 1s 刷新一次，避免每帧 setText
+    int          m_mqttPublished = 0;         // broker 已确认（PUBACK）的消息数
 
     // 帧率统计
     QElapsedTimer m_chartTimer;

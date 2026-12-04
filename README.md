@@ -261,6 +261,54 @@ CREATE TABLE IF NOT EXISTS light_log (
 
 ---
 
+## IoT 上报（手写 MQTT 3.1.1 客户端）
+
+网关在串口/TCP 解析出每一帧后，同时把数据发布到 MQTT broker（pub/sub + Topic + QoS）。
+**MQTT 客户端没有引第三方库**——`mqttclient.h/.cpp` 手写了精简 MQTT 3.1.1 实现（约 500 行），
+覆盖：报文编解码（CONNECT/PUBLISH/PUBACK/SUBSCRIBE/PINGREQ/DISCONNECT + 变字节剩余长度）、
+**离线缓存**（未连接时 publish 进队列，上限 500，满丢最老并计数）、
+**QoS1 补发**（在途表超时带 DUP=1 重发；重连后先补在途帧再补离线队列）、
+**遗嘱 LWT**（非正常掉线由 broker 代发 offline）、心跳与自动重连。
+
+### 界面与配置
+
+设备卡片下方新增「IoT 上报 · MQTT」卡片：Broker 地址/端口 + 连接按钮，
+状态胶囊显示连接状态与缓存水位。每帧发布 `ao/gateway/light`（JSON payload，QoS1）；
+遗嘱 `ao/gateway/status=offline`（retain，掉线后来者也能看到）。
+支持环境变量免手点：`AO_MQTT=host:port` 启动即自动连接。
+
+### 联调（Ubuntu VM 里的 Mosquitto）
+
+```bash
+# VM 里起 broker（192.168.5.50）
+mosquitto -c /etc/mosquitto/mosquitto.conf -d     # listener 1883 0.0.0.0 + allow_anonymous true
+mosquitto_sub -t 'ao/#' -v                        # 订阅观察
+
+# Windows 侧上位机自动连 broker
+set AO_MQTT=192.168.5.50:1883
+build\AoMonitor.exe
+```
+
+### 手写客户端的两个真实坑（联调实测发现）
+
+1. **连接被拒不会触发 `disconnected()`**。QTcpSocket 从未连接成功过时，
+   `Connection refused` 只发 `errorOccurred`；重连定时器若只在 `disconnected` 里启动，
+   broker 停机期间首次连接失败的客户端会永久卡死 → 错误处理里补启动。
+2. **不能用 `isOpen()` 判断能否重连**。连接失败后 openMode 仍是 ReadWrite，
+   `isOpen()` 返回 true，重连分支被永久跳过 → 必须查 `state() == UnconnectedState`。
+
+两个坑都在「broker 停机 → 恢复」实测中暴露：修前缓存涨到 191 条后客户端永远 `up 0/3`；
+修后 broker 恢复 3 秒内 3 台设备全部重连、191 条缓存排空补发。
+
+### 测试
+
+`tests/test_mqttclient.cpp`（8 用例，FakeBroker 用 QTcpServer 真实环回）：
+编解码边界（varint 127/128/16383/16384）、CONNECT+PUBLISH+PUBACK 全流程、
+离线缓存补发有序性、QoS1 超时 DUP 重发（packetId 一致）、
+遗嘱字段逐字节核对、优雅断开不发遗嘱、异常断开重连。
+
+---
+
 ## 依赖
 
 | 项 | 版本 / 说明 |
@@ -352,6 +400,7 @@ sudo usermod -aG dialout $USER
 | 波形不动 | 横轴窗口未跟随数据平移（QtCharts 横轴是真实数值，必须 `setRange(min, min+299)` 整体平移，只改一头会导致新数据落在可视范围外） |
 | Linux 打开串口 `Permission denied` | 未加 `dialout` 组或未重新登录 |
 | TCP「连接被拒绝」 | AOSimulator 没启动或端口不对（默认 9000）；同机环回不受防火墙影响，跨机需放行入站 |
+| 新构建目录里 exe 起不来：`无法定位程序输入点 _Z11qt_assert_xPKcS0_S0_i`，退出码 `0xc0000139` | exe 旁没有 Qt DLL，Windows 沿 PATH 命中了 `C:\Program Files\010 Editor` 自带的 Qt **6.4.3**（系统 PATH 恒在用户 PATH 前，调顺序无用）。`CMakeLists.txt` 已给每个可执行目标挂 POST_BUILD `windeployqt`，**构建一次即可**；只跑 ctest 不构建就会踩这个 |
 
 ---
 
@@ -367,7 +416,7 @@ AOMonitor/
 ├── waveformglwidget.h/.cpp # QOpenGLWidget 波形：VAO + 环形 VBO + GLSL 330 + 网格 + 60Hz 重绘 + 帧率统计
 ├── tcpclient.h/.cpp        # TCP 数据源：连接管理 + 吐字节，不碰 UI，可与 QTcpServer 环回单测
 ├── tests/
-│   ├── test_ao_monitor.cpp # FrameParser 27 用例
+│   ├── test_ao_monitor.cpp # FrameParser 28 用例（含 QSignalSpy 同步/异步两条路径）
 │   └── test_tcpclient.cpp  # TcpClient 7 用例（真实 TCP 环回，不 mock）
 ├── AoMonitor_zh_CN.ts      # 中文翻译源
 ├── dist/                   # windeployqt 打包产物（免安装即用）

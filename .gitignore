@@ -88,3 +88,7 @@ CMakeLists.txt.user*
 
 # gcovr 覆盖率报告（827KB 内联 CSS，本地按需重新生成）
 /docs/coverage/
+
+# release artifacts / test output
+*.zip
+ut_result.txt

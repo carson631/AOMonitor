@@ -21,6 +21,8 @@ qt_add_executable(AoMonitor
     frameparser.h
     tcpclient.cpp
     tcpclient.h
+    mqttclient.cpp
+    mqttclient.h
 )
 
 qt_add_translations(
@@ -47,27 +49,36 @@ target_include_directories(AoMonitor PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 # ---------- Windows：每次构建后把 Qt 运行库拷到 exe 旁 ----------
 # 本机系统 PATH 里有 "C:\Program Files\010 Editor"，它自带 Qt 6.4.3 的 Qt6Core.dll，
 # 且系统 PATH 恒排在用户 PATH 之前。exe 旁边没有 DLL 时 Windows 会先命中 6.4.3，
-# 报 "无法定位程序输入点 _Z11qt_assert_xPKcS0_S0_i"。部署到 exe 旁可彻底规避。
+# 报 "无法定位程序输入点 _Z11qt_assert_xPKcS0_S0_i"（进程退出码 0xc0000139）。
+# 部署到 exe 旁可彻底规避。
 if(WIN32)
     get_target_property(_qmake_exe Qt6::qmake IMPORTED_LOCATION)
     get_filename_component(_qt_bin_dir "${_qmake_exe}" DIRECTORY)
     find_program(WINDEPLOYQT_EXECUTABLE windeployqt HINTS "${_qt_bin_dir}" NO_DEFAULT_PATH)
-    if(WINDEPLOYQT_EXECUTABLE)
-        add_custom_command(TARGET AoMonitor POST_BUILD
+    # 部署后 app 目录里有 platforms\qwindows.dll，其搜索优先级最高；
+    # ctest 的 offscreen 平台会因此找不到 qoffscreen.dll 而 fail-fast。
+    # 记录完整插件目录，等 add_test 之后统一设置（顺序不能反）。
+    get_filename_component(_qt_plugin_dir "${_qt_bin_dir}/../plugins" REALPATH)
+endif()
+
+# 每个可执行目标都要单独部署，不能只挂在 AoMonitor 上：
+# build/、build-test/、build-cov/ 是三个互不相干的目录，各自需要一份 DLL。
+# 只挂 AoMonitor 的话，在 build-cov 里 "只编测试目标"（--target aomonitor_tests）
+# 就不会触发部署，测试进程退回 PATH 命中别人的 Qt → 0xc0000139。
+function(aomonitor_deploy_qt target)
+    if(WIN32 AND WINDEPLOYQT_EXECUTABLE)
+        add_custom_command(TARGET ${target} POST_BUILD
             COMMAND "${WINDEPLOYQT_EXECUTABLE}"
                     --no-translations
                     --no-opengl-sw              # 用系统 OpenGL（本程序跑真实 GL 波形）
                     --no-system-d3d-compiler
-                    "$<TARGET_FILE:AoMonitor>"
-            COMMENT "windeployqt: 把 Qt 运行库部署到 exe 旁（防止 PATH 上其他软件的 Qt 抢占）"
+                    "$<TARGET_FILE:${target}>"
+            COMMENT "windeployqt: 部署 ${target} 的 Qt 运行库到 exe 旁（防止 PATH 上其他软件的 Qt 抢占）"
             VERBATIM)
-
-        # 部署后 app 目录里有 platforms\qwindows.dll，其搜索优先级最高；
-        # ctest 的 offscreen 平台会因此找不到 qoffscreen.dll 而 fail-fast。
-        # 记录完整插件目录，等 add_test 之后统一设置（顺序不能反）。
-        get_filename_component(_qt_plugin_dir "${_qt_bin_dir}/../plugins" REALPATH)
     endif()
-endif()
+endfunction()
+
+aomonitor_deploy_qt(AoMonitor)
 
 # ---------- 单元测试（Qt Test） ----------
 # FrameParser 是纯逻辑类，测试不创建窗口，无显示环境（CI）也能跑：
@@ -80,6 +91,7 @@ qt_add_executable(aomonitor_tests
 )
 target_link_libraries(aomonitor_tests PRIVATE Qt6::Core Qt6::Test)
 target_include_directories(aomonitor_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+aomonitor_deploy_qt(aomonitor_tests)
 add_test(NAME aomonitor_tests COMMAND aomonitor_tests)
 
 # TCP 数据源测试：测试内起一个 QTcpServer 做真实环回（不 mock），
@@ -93,13 +105,26 @@ qt_add_executable(aomonitor_tcp_tests
 )
 target_link_libraries(aomonitor_tcp_tests PRIVATE Qt6::Core Qt6::Test Qt6::Network)
 target_include_directories(aomonitor_tcp_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+aomonitor_deploy_qt(aomonitor_tcp_tests)
 add_test(NAME aomonitor_tcp_tests COMMAND aomonitor_tcp_tests)
+
+# MQTT 上报测试：编解码单测 + FakeBroker（QTcpServer 真实环回）测
+# 连接/PUBACK/重传 DUP/离线缓存补发/遗嘱字段/拔线重连
+qt_add_executable(aomonitor_mqtt_tests
+    tests/test_mqttclient.cpp
+    mqttclient.cpp
+    mqttclient.h
+)
+target_link_libraries(aomonitor_mqtt_tests PRIVATE Qt6::Core Qt6::Test Qt6::Network)
+target_include_directories(aomonitor_mqtt_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+aomonitor_deploy_qt(aomonitor_mqtt_tests)
+add_test(NAME aomonitor_mqtt_tests COMMAND aomonitor_mqtt_tests)
 
 # 两个测试都用 offscreen 平台跑（无需显示器）。注意 windeployqt 部署后，
 # app 目录的 platforms\ 搜索优先级最高，里面只有 qwindows.dll，
 # 不补 QT_PLUGIN_PATH 就会找不到 qoffscreen.dll 直接 fail-fast。
 if(WIN32 AND _qt_plugin_dir)
-    set_tests_properties(aomonitor_tests aomonitor_tcp_tests PROPERTIES
+    set_tests_properties(aomonitor_tests aomonitor_tcp_tests aomonitor_mqtt_tests PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_PLUGIN_PATH=${_qt_plugin_dir}")
 endif()
 

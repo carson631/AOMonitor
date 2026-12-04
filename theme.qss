@@ -78,7 +78,9 @@ QFrame#hSep2 {
 /* ---------------- TCP 地址/端口输入 ---------------- */
 
 QLineEdit#hostEdit,
-QSpinBox#portSpin {
+QSpinBox#portSpin,
+QLineEdit#mqttHostEdit,
+QSpinBox#mqttPortSpin {
     background: #0f1830;
     border: 1px solid #26334f;
     border-radius: 8px;
@@ -89,25 +91,33 @@ QSpinBox#portSpin {
 }
 
 QLineEdit#hostEdit:focus,
-QSpinBox#portSpin:focus {
+QSpinBox#portSpin:focus,
+QLineEdit#mqttHostEdit:focus,
+QSpinBox#mqttPortSpin:focus {
     border: 1px solid #38bdf8;
 }
 
 QLineEdit#hostEdit:disabled,
-QSpinBox#portSpin:disabled {
+QSpinBox#portSpin:disabled,
+QLineEdit#mqttHostEdit:disabled,
+QSpinBox#mqttPortSpin:disabled {
     color: #55648a;
     border-color: #1c2740;
 }
 
 QSpinBox#portSpin::up-button,
-QSpinBox#portSpin::down-button {
+QSpinBox#portSpin::down-button,
+QSpinBox#mqttPortSpin::up-button,
+QSpinBox#mqttPortSpin::down-button {
     background: #16223a;
     border: none;
     width: 16px;
 }
 
 QSpinBox#portSpin::up-button:hover,
-QSpinBox#portSpin::down-button:hover {
+QSpinBox#portSpin::down-button:hover,
+QSpinBox#mqttPortSpin::up-button:hover,
+QSpinBox#mqttPortSpin::down-button:hover {
     background: #1f2d4a;
 }
 
@@ -226,6 +236,25 @@ QPushButton#tcpButton:disabled {
     border-color: #1c2740;
     color: #54637f;
     font-weight: 400;
+}
+
+/* MQTT 连接按钮：青绿系与蓝底卡片区分开，一眼认出这是"出口"方向的按钮 */
+QPushButton#mqttButton {
+    background: #0f6e56;
+    border: 1px solid #1d9e75;
+    color: #ffffff;
+    font-weight: 600;
+    min-width: 96px;
+}
+
+QPushButton#mqttButton:hover {
+    background: #14856a;
+}
+
+QLabel#mqttStatus {
+    color: #8fa3c7;
+    font-size: 12px;
+    font-family: Consolas, "DejaVu Sans Mono", "Courier New", monospace;
 }
 
 QPushButton#searchButton {
