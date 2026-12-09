@@ -309,6 +309,52 @@ build\AoMonitor.exe
 
 ---
 
+## 数据采集（Modbus RTU）
+
+原来的 `$DATA,<AO>#` ASCII 帧已换成工业标准的 Modbus RTU 二进制帧，上位机做**主站主动轮询**：
+
+```
+请求  01 03 00 00 00 01 84 0A        # 从站1 读保持寄存器0，1个
+响应  01 03 02 07 3C xx xx           # byteCount=2，值 0x073C=1852
+异常  01 83 02 C0 F1                 # 异常码 02 = 非法数据地址
+```
+
+| 能力 | 说明 |
+|---|---|
+| CRC16 | 0xA001，低字节先发，整帧校验结果为 0 |
+| 功能码 | 03/04 读、06 写单、10 写多、异常 0x80+func |
+| 切帧 | 长度推断为主（凑够就验 CRC）+ 3.5 字符静默兜底 |
+| 失步恢复 | 坏 CRC 只跳过起点不删缓冲，避免吞掉后面的真帧 |
+| 主站轮询 | 从站地址 / 寄存器地址 / 周期可配，串口与 TCP 共用一条发送路径 |
+| 超时重发 | 默认 400ms 超时 + 3 次重发（可配）；收到响应即取消在途重发；耗尽记一次失败 |
+| Modbus TCP | 链路下拉选 `TCP/MBAP`：7B MBAP 头 + 长度字段分帧，帧体解析完全复用 RTU；事务 ID 校验丢弃迟到响应 |
+| 静默时间 | RTU 串口按波特率算（9600→4ms），RTU over TCP 用固定 10ms；MBAP 走长度字段 |
+
+界面新增「数据采集 · Modbus 主站」卡片，状态行实时显示
+`轮询中/已停止 · 链路(RTU/MBAP) · 正常帧 N · 异常/坏帧 N · 重发 N 超时 M · 最近值`。
+
+完整接入步骤、报文示例、STM32 从站固件骨架、排错表见 **[ModbusRTU接入步骤.md](ModbusRTU接入步骤.md)**。
+
+```bash
+# 从站（AOSimulator）— RTU over TCP
+./build/AOSimulator.exe --modbus 9502 --slave-id 1
+
+# 从站 — Modbus TCP（MBAP）
+./build/AOSimulator.exe --modbus 9502 --slave-id 1 --mbap
+
+# 主站无头联调：RTU over TCP
+AO_AUTO_TCP=127.0.0.1:9502 AO_MODBUS_POLL=1 ./build/AoMonitor.exe
+
+# 主站无头联调：Modbus TCP
+AO_AUTO_TCP=127.0.0.1:9502 AO_MODBUS_TCP=1 AO_MODBUS_POLL=1 ./build/AoMonitor.exe
+```
+
+`tests/test_modbusrtu.cpp` 33 个用例：CRC 标准向量、组帧、03/04/06 解析、异常帧、
+半包重组、多帧粘连、前导噪声、坏 CRC、静默失步恢复；MBAP 互转/半包/多 ADU/重同步、
+MBAP 响应喂 RTU 解析器；超时首帧/收到响应取消/重发耗尽/abort。
+
+---
+
 ## 依赖
 
 | 项 | 版本 / 说明 |

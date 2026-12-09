@@ -7,6 +7,8 @@
 #include <QtCharts/QLineSeries>
 #include <QtCharts/QValueAxis>
 
+#include "modbusrtu.h"
+
 QT_BEGIN_NAMESPACE
 namespace Ui {
 class MainWindow;
@@ -15,12 +17,13 @@ QT_END_NAMESPACE
 
 class WaveformGLWidget;
 class QTimer;
-class FrameParser;
+class ModbusRtuParser;
 class TcpClient;
 class MqttClient;
 class QGroupBox;
 class QLineEdit;
 class QSpinBox;
+class QComboBox;
 class QPushButton;
 class QLabel;
 
@@ -45,8 +48,10 @@ private slots:
     void on_stressButton_clicked();     // 压测开关：合成数据灌给两边，放大性能差异
     void on_tcpButton_clicked();        // 连接/断开 TCP 数据源（二次点击为断开）
     void on_mqttButton_clicked();       // 连接/断开 MQTT Broker（二次点击为断开）
-    void onReadyRead();                 // 收到字节 → 喂给 FrameParser 切帧
-    void onFrameParsed(qint64 value);   // FrameParser 切出一帧 → 显示/入库/喂波形
+    void on_modbusButton_clicked();     // 启动/停止 Modbus 主站轮询
+    void onReadyRead();                 // 收到字节 → 喂给 ModbusRtuParser 切帧
+    void onFrameParsed(qint64 value);   // 解析出一帧 → 显示/入库/喂波形
+    void onModbusDecoded(const ModbusFrame &frame);  // 完整帧信息（功能码/异常）
 
 private:
     void refreshPorts();                // 枚举可用串口，填充 chuankouBox
@@ -59,11 +64,17 @@ private:
     void setSourceUi(int index);        // 数据源切换：串口组 / TCP 组互斥启停
     void initMqttCard();                // 创建 IoT 上报卡片（MQTT 网关，代码构建不进 .ui）
     void updateMqttLabel();             // 刷新 MQTT 状态行：在线/离线/缓存水位/补发计数
+    void initModbusCard();              // 创建 Modbus 主站卡片（代码构建，不进 .ui）
+    void sendModbusPoll();              // 组一帧 03 请求并按当前数据源发出
+    void writeModbusWire(const QByteArray &wire);   // 把线上帧写到当前数据源（RTU 或 MBAP）
+    void updateModbusLabel();           // 刷新 Modbus 状态行：轮询/帧数/异常数
 
     Ui::MainWindow *ui;
     QSerialPort *m_serial = nullptr;    // 以 this 为父对象，窗口析构自动回收
     TcpClient   *m_tcp    = nullptr;    // TCP 数据源：与串口同级，喂同一个 FrameParser
-    FrameParser *m_parser = nullptr;    // 切帧逻辑在纯逻辑类里，可脱离界面单测
+    ModbusRtuParser *m_parser = nullptr; // Modbus RTU 切帧（CRC+长度推断），可脱离界面单测
+    ModbusTcpFramer *m_tcpFramer = nullptr;  // Modbus TCP：MBAP 分帧 + 与 RTU 互转
+    ModbusRetryController *m_retry = nullptr; // 主站超时重发状态机
     qint64 m_lastValue = -1;            // 最近一次成功解析的光照值
     QLineSeries *m_series = nullptr;
     QValueAxis  *m_axisX  = nullptr;
@@ -97,5 +108,24 @@ private:
     double m_chartMs     = 0.0;         // QtCharts 每帧平均数据处理耗时
     double m_glFps       = 0.0;
     double m_glMs        = 0.0;
+
+    // ---- Modbus RTU 主站轮询 ----
+    QGroupBox   *m_modbusCard   = nullptr;
+    QSpinBox    *m_modbusAddr   = nullptr;   // 从站地址
+    QSpinBox    *m_modbusReg    = nullptr;   // 起始寄存器（保持寄存器）
+    QSpinBox    *m_modbusPeriod = nullptr;   // 轮询周期 ms
+    QSpinBox    *m_modbusTimeout = nullptr;  // 响应超时 ms
+    QSpinBox    *m_modbusRetries = nullptr;  // 最大重发次数
+    QComboBox   *m_modbusMode    = nullptr;  // 链路：RTU over TCP / Modbus TCP(MBAP)
+    QPushButton *m_modbusButton = nullptr;
+    QLabel      *m_modbusStatus = nullptr;
+    QTimer      *m_pollTimer    = nullptr;
+    int          m_pollFrames   = 0;         // 累计成功解析帧数
+    int          m_pollErrors   = 0;         // 累计异常/坏帧数
+    int          m_pollResends  = 0;         // 累计重发次数
+    int          m_pollTimeouts = 0;         // 累计重发耗尽次数
+    quint16      m_mbapTxId     = 0;         // Modbus TCP 事务 ID（每轮轮询递增）
+    quint16      m_mbapExpectTx = 0;         // 当前在途请求的事务 ID（重发不变，仅校验响应）
+    bool         m_mbapMode     = false;     // TCP 链路上是否走 MBAP（否则 RTU over TCP）
 };
 #endif // MAINWINDOW_H

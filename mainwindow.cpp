@@ -1,7 +1,6 @@
 #include "mainwindow.h"
 #include "ui_mainwindow.h"
 #include "waveformglwidget.h"
-#include "frameparser.h"
 #include "tcpclient.h"
 #include "mqttclient.h"
 
@@ -25,6 +24,7 @@
 #include <QGroupBox>
 #include <QLineEdit>
 #include <QSpinBox>
+#include <QComboBox>
 #include <QPushButton>
 #include <QLabel>
 #include <QBoxLayout>
@@ -38,13 +38,22 @@ MainWindow::MainWindow(QWidget *parent)
     , ui(new Ui::MainWindow)
     , m_serial(new QSerialPort(this))   // 挂到对象树，窗口析构时自动删除
     , m_tcp(new TcpClient(this))        // TCP 数据源：与串口同级，喂同一个 FrameParser
-    , m_parser(new FrameParser(this))   // 切帧与 UI 解耦：Parser 发信号，这里只管展示
+    , m_parser(new ModbusRtuParser(this)) // Modbus RTU 切帧：CRC+长度推断，与 UI 解耦可单测
+    , m_tcpFramer(new ModbusTcpFramer(this))
+    , m_retry(new ModbusRetryController(this))
 {
     ui->setupUi(this);
 
     // 每切出一帧有效数据 → 显示、按需入库、喂两个波形
-    connect(m_parser, &FrameParser::frameParsed,
+    connect(m_parser, &ModbusRtuParser::frameParsed,
             this, &MainWindow::onFrameParsed);
+    connect(m_parser, &ModbusRtuParser::frameDecoded,
+            this, &MainWindow::onModbusDecoded);
+    connect(m_parser, &ModbusRtuParser::badFrame, this, [this](const QByteArray &, const QString &why) {
+        ++m_pollErrors;
+        updateModbusLabel();
+        ui->statusbar->showMessage(QStringLiteral("Modbus 坏帧：%1").arg(why), 2500);
+    });
 
     // 波特率下拉框：常用值，默认 9600（与 STM32 端 Serial.c 一致）
     const QList<qint32> bauds = {
@@ -126,13 +135,39 @@ MainWindow::MainWindow(QWidget *parent)
     // 串口每来一批字节就触发 onReadyRead（相当于 STM32 的接收中断）
     connect(m_serial, &QSerialPort::readyRead, this, &MainWindow::onReadyRead);
 
-    // ---- TCP 数据源：与串口走完全相同的切帧管线 ----
-    // 字节到了喂 FrameParser；连接/断开只切换 UI 状态与解析器清零
+    // ---- TCP 数据源 ----
+    // RTU over TCP：字节直接喂 RTU 解析器；Modbus TCP：先经 MBAP 分帧器剥 7B 头再喂。
+    // 两条路最终都进同一个 ModbusRtuParser，帧体解析完全复用。
     connect(m_tcp, &TcpClient::bytesReceived, this, [this](const QByteArray &bytes) {
-        m_parser->feed(bytes);
+        if (m_mbapMode)
+            m_tcpFramer->feed(bytes);
+        else
+            m_parser->feed(bytes);
     });
+    // MBAP 的 PDU 无 CRC：转成带 CRC 的 RTU 帧再喂老解析器（帧体解析一行不改）
+    connect(m_tcpFramer, &ModbusTcpFramer::aduReady, this,
+            [this](const QByteArray &adu, quint16 txId, quint8) {
+                // 事务 ID 不符 = 上一轮超时后迟到的响应，丢弃，别误判成本轮成功
+                if (txId != m_mbapExpectTx) {
+                    ui->statusbar->showMessage(
+                        QStringLiteral("丢弃过期 Modbus TCP 响应：事务 ID %1（期望 %2）")
+                            .arg(txId).arg(m_mbapExpectTx), 2000);
+                    return;
+                }
+                const QByteArray rtu = ModbusTcpFramer::mbapToRtu(adu);
+                if (!rtu.isEmpty())
+                    m_parser->feed(rtu);
+            });
+    connect(m_tcpFramer, &ModbusTcpFramer::badAdu, this,
+            [this](const QByteArray &, const QString &why) {
+                ++m_pollErrors;
+                updateModbusLabel();
+                ui->statusbar->showMessage(QStringLiteral("Modbus TCP 坏 ADU：%1").arg(why), 2500);
+            });
     connect(m_tcp, &TcpClient::connected, this, [this](const QString &peer) {
         m_parser->reset();                              // 不带上一轮残留
+        m_tcpFramer->reset();
+        m_parser->setBaudRate(0);                       // TCP 无波特率，用固定 10ms 静默窗口
         setConnectionUi(true, QStringLiteral("TCP %1").arg(peer));
         ui->statusbar->showMessage(QStringLiteral("已连接 %1，等待 $DATA 帧…").arg(peer), 5000);
     });
@@ -152,6 +187,9 @@ MainWindow::MainWindow(QWidget *parent)
 
     // IoT 上报：MQTT 网关卡片（代码构建，插在设备卡片与波形卡片之间）
     initMqttCard();
+
+    // Modbus RTU 主站卡片（代码构建，插在 MQTT 卡片与波形卡片之间）
+    initModbusCard();
 
     // 自测模式（无人值守验证）：AO_AUTO_TCP=host:port 启动后自动连 TCP 数据源，
     // 用于与 AOSimulator 做端到端联调（AO_SELFTEST 仍可叠加）
@@ -348,6 +386,7 @@ void MainWindow::on_openButton_clicked()
     m_serial->setFlowControl(QSerialPort::NoFlowControl);
 
     m_parser->reset();                                  // 不带上一轮的残留数据
+    m_parser->setBaudRate(ui->botelvBox->currentData().toInt());  // 3.5字符静默按实际波特率算
     if (!m_serial->open(QIODevice::ReadWrite)) {
         // 按错误类型给排查提示，和 Windows 上"拒绝访问"的经验对上
         QString why;
@@ -395,6 +434,17 @@ void MainWindow::setSourceUi(int index)
 {
     const bool serialTab = (index == 0);
 
+    // 切数据源就把轮询停掉：发送通道变了，继续轮询会往错的一路写
+    if (m_pollTimer && m_pollTimer->isActive()) {
+        m_pollTimer->stop();
+        if (m_retry)
+            m_retry->abort();
+        if (m_modbusButton)
+            m_modbusButton->setText(QStringLiteral("开始轮询"));
+    }
+    if (m_tcpFramer)
+        m_tcpFramer->reset();
+
     // 两组控件互斥"显示"而不是只禁用：两组合计约 1540px，卡片只有 1160px，
     // 同时显示会让布局把控件压到重叠（串口下拉框的长文本会糊到"波特率"上）
     const QList<QWidget *> serialWidgets = {
@@ -437,6 +487,8 @@ void MainWindow::setSourceUi(int index)
         setConnectionUi(false, serialTab ? QStringLiteral("串口未连接")
                                          : QStringLiteral("TCP 未连接"));
     }
+
+    updateModbusLabel();                    // 卡片已建好时才生效，构造早期自动跳过
 }
 
 // ---------- 连接 / 断开 TCP ----------
@@ -593,28 +645,265 @@ void MainWindow::updateMqttLabel()
     }
 }
 
+// ---------- Modbus RTU 主站 ----------
+//
+// 方向与 MQTT 相反：这里是"问"（主站发 03 请求），STM32/模拟器做从站回响应。
+//   请求  [addr][03][regHi][regLo][00][01][crcLo][crcHi]        8 字节
+//   响应  [addr][03][02][valHi][valLo][crcLo][crcHi]            7 字节
+//   异常  [addr][83][exCode][crcLo][crcHi]                      5 字节
+// 轮询开关与"查询一次"共用同一条发送路径，串口/TCP 任选其一。
+void MainWindow::initModbusCard()
+{
+    m_modbusCard = new QGroupBox(QStringLiteral("数据采集 · Modbus 主站"), this);
+    auto *row = new QHBoxLayout();
+    row->setSpacing(6);
+
+    row->addWidget(new QLabel(QStringLiteral("从站"), m_modbusCard));
+    m_modbusAddr = new QSpinBox(m_modbusCard);
+    m_modbusAddr->setRange(1, 247);                     // Modbus 从站地址 1~247
+    m_modbusAddr->setValue(1);
+    m_modbusAddr->setToolTip(QStringLiteral("从站地址：STM32 固件里配置的 slave id"));
+    row->addWidget(m_modbusAddr);
+
+    row->addWidget(new QLabel(QStringLiteral("寄存器"), m_modbusCard));
+    m_modbusReg = new QSpinBox(m_modbusCard);
+    m_modbusReg->setRange(0, 65535);
+    m_modbusReg->setValue(0);
+    m_modbusReg->setToolTip(QStringLiteral("保持寄存器起始地址（0-based，与固件 Register_Read 对应）"));
+    row->addWidget(m_modbusReg);
+
+    row->addWidget(new QLabel(QStringLiteral("周期"), m_modbusCard));
+    m_modbusPeriod = new QSpinBox(m_modbusCard);
+    m_modbusPeriod->setRange(50, 60000);
+    m_modbusPeriod->setSingleStep(100);
+    m_modbusPeriod->setValue(1000);
+    m_modbusPeriod->setSuffix(QStringLiteral(" ms"));
+    row->addWidget(m_modbusPeriod);
+
+    row->addWidget(new QLabel(QStringLiteral("超时"), m_modbusCard));
+    m_modbusTimeout = new QSpinBox(m_modbusCard);
+    m_modbusTimeout->setRange(50, 60000);
+    m_modbusTimeout->setSingleStep(50);
+    m_modbusTimeout->setValue(400);                     // 工业常用 200~500ms
+    m_modbusTimeout->setSuffix(QStringLiteral(" ms"));
+    m_modbusTimeout->setToolTip(QStringLiteral("发出请求后等多久判丢帧；超时即重发"));
+    row->addWidget(m_modbusTimeout);
+
+    row->addWidget(new QLabel(QStringLiteral("重发"), m_modbusCard));
+    m_modbusRetries = new QSpinBox(m_modbusCard);
+    m_modbusRetries->setRange(0, 10);
+    m_modbusRetries->setValue(3);
+    m_modbusRetries->setSuffix(QStringLiteral(" 次"));
+    m_modbusRetries->setToolTip(QStringLiteral("最多重发次数，0 = 不重发"));
+    row->addWidget(m_modbusRetries);
+
+    row->addWidget(new QLabel(QStringLiteral("链路"), m_modbusCard));
+    m_modbusMode = new QComboBox(m_modbusCard);
+    m_modbusMode->addItem(QStringLiteral("RTU"), static_cast<int>(0));      // 串口 RTU / RTU over TCP
+    m_modbusMode->addItem(QStringLiteral("TCP/MBAP"), static_cast<int>(1)); // Modbus TCP（7B MBAP 头）
+    m_modbusMode->setToolTip(QStringLiteral(
+        "RTU：串口或 RTU over TCP；TCP/MBAP：标准 Modbus TCP（剥 7 字节头，无 CRC）"));
+    row->addWidget(m_modbusMode);
+
+    m_modbusButton = new QPushButton(QStringLiteral("开始轮询"), m_modbusCard);
+    m_modbusButton->setObjectName(QStringLiteral("modbusButton"));
+    connect(m_modbusButton, &QPushButton::clicked,
+            this, &MainWindow::on_modbusButton_clicked);
+    row->addWidget(m_modbusButton);
+    row->addStretch(1);
+
+    auto *col = new QVBoxLayout(m_modbusCard);
+    col->setSpacing(4);
+    col->addLayout(row);
+    m_modbusStatus = new QLabel(m_modbusCard);
+    m_modbusStatus->setObjectName(QStringLiteral("modbusStatus"));
+    col->addWidget(m_modbusStatus);
+    m_modbusCard->setToolTip(QStringLiteral(
+        "03 读保持寄存器 · CRC16 0xA001 · 异常 0x80+功能码 · RTU 3.5 字符静默 / TCP MBAP 长度字段分帧 · 超时重发"));
+
+    // 控件按配置初始化重试状态机
+    auto applyRetryCfg = [this]() {
+        m_retry->configure(m_modbusTimeout->value(), m_modbusRetries->value());
+    };
+    applyRetryCfg();
+    connect(m_modbusTimeout, qOverload<int>(&QSpinBox::valueChanged), this, [applyRetryCfg](int) {
+        applyRetryCfg();
+    });
+    connect(m_modbusRetries, qOverload<int>(&QSpinBox::valueChanged), this, [applyRetryCfg](int) {
+        applyRetryCfg();
+    });
+    connect(m_modbusMode, qOverload<int>(&QComboBox::currentIndexChanged), this,
+            [this](int index) {
+                m_mbapMode = (index == 1);
+                m_tcpFramer->reset();
+                m_parser->reset();
+                updateModbusLabel();
+            });
+
+    // 状态机：每次要发帧都走 writeModbusWire；收到响应/耗尽都记状态
+    connect(m_retry, &ModbusRetryController::sendFrame,
+            this, &MainWindow::writeModbusWire);
+    connect(m_retry, &ModbusRetryController::retryScheduled, this, [this](int attempt) {
+        ++m_pollResends;
+        ui->statusbar->showMessage(
+            QStringLiteral("Modbus 第 %1 次重发（共 %2 次）")
+                .arg(attempt).arg(m_modbusRetries->value()), 2000);
+        updateModbusLabel();
+    });
+    connect(m_retry, &ModbusRetryController::timedOut, this, [this](int attempts) {
+        ++m_pollTimeouts;
+        ++m_pollErrors;
+        ui->statusbar->showMessage(
+            QStringLiteral("Modbus 超时：重发 %1 次仍无响应").arg(attempts), 5000);
+        updateModbusLabel();
+    });
+
+    m_pollTimer = new QTimer(this);
+    m_pollTimer->setTimerType(Qt::CoarseTimer);
+    connect(m_pollTimer, &QTimer::timeout, this, &MainWindow::sendModbusPoll);
+
+    // mainLayout：0=标题 1=设备卡 2=MQTT卡 3=波形区 → 插在 MQTT 之后、波形之前
+    ui->mainLayout->insertWidget(3, m_modbusCard);
+    updateModbusLabel();
+
+    // 无人值守联调：AO_MODBUS_POLL=1 启动即自动轮询；AO_MODBUS_TCP=1 走 MBAP；
+    // AO_MODBUS_TIMEOUT / AO_MODBUS_RETRIES 可覆盖超时与重发次数。
+    if (qEnvironmentVariableIntValue("AO_MODBUS_TCP") > 0)
+        m_modbusMode->setCurrentIndex(1);
+    if (qEnvironmentVariableIntValue("AO_MODBUS_TIMEOUT") > 0)
+        m_modbusTimeout->setValue(qEnvironmentVariableIntValue("AO_MODBUS_TIMEOUT"));
+    if (qEnvironmentVariableIntValue("AO_MODBUS_RETRIES") > 0)
+        m_modbusRetries->setValue(qEnvironmentVariableIntValue("AO_MODBUS_RETRIES"));
+    if (qEnvironmentVariableIntValue("AO_MODBUS_POLL") > 0) {
+        QTimer::singleShot(1500, this, [this]() {
+            if (!m_pollTimer->isActive())
+                on_modbusButton_clicked();
+        });
+    }
+}
+
+void MainWindow::on_modbusButton_clicked()
+{
+    if (m_pollTimer->isActive()) {
+        m_pollTimer->stop();
+        m_retry->abort();                               // 停轮询即取消在途重发
+        m_modbusButton->setText(QStringLiteral("开始轮询"));
+        ui->statusbar->showMessage(QStringLiteral("Modbus 轮询已停止"), 3000);
+        updateModbusLabel();
+        return;
+    }
+
+    if (!m_serial->isOpen() && !m_tcp->isConnected()) {
+        ui->statusbar->showMessage(QStringLiteral("串口/TCP 均未连接，无法轮询"), 3000);
+        return;
+    }
+
+    m_pollTimer->start(m_modbusPeriod->value());
+    m_modbusButton->setText(QStringLiteral("停止轮询"));
+    sendModbusPoll();                                    // 立即发第一帧，不等一个周期
+    ui->statusbar->showMessage(
+        QStringLiteral("Modbus 轮询已启动：%1 ms/次").arg(m_modbusPeriod->value()), 3000);
+    updateModbusLabel();
+}
+
+void MainWindow::sendModbusPoll()
+{
+    // 上一轮还在等响应/重发：不叠发新请求，否则事务 ID 和响应匹配全乱
+    if (m_retry->active())
+        return;
+
+    const quint8  addr = static_cast<quint8>(m_modbusAddr->value());
+    const quint16 reg  = static_cast<quint16>(m_modbusReg->value());
+    const QByteArray rtu = ModbusRtuParser::buildReadHoldings(addr, reg, 1);
+
+    // 串口永远是 RTU；TCP 才看链路下拉是 RTU over TCP 还是 Modbus TCP(MBAP)
+    QByteArray wire = rtu;
+    if (m_tcp->isConnected() && m_mbapMode) {
+        wire = ModbusTcpFramer::rtuToMbap(rtu, m_mbapTxId);
+        m_mbapExpectTx = m_mbapTxId;                     // 本轮在途事务 ID
+        ++m_mbapTxId;
+    }
+
+    // 交给重试状态机发：它负责首帧 + 超时重发，重发时复用同一帧（含同一事务 ID）
+    m_retry->start(wire);
+    updateModbusLabel();
+}
+
+void MainWindow::writeModbusWire(const QByteArray &wire)
+{
+    if (m_serial->isOpen()) {
+        m_serial->write(wire);
+    } else if (m_tcp->isConnected()) {
+        m_tcp->send(wire);
+    } else {
+        m_pollTimer->stop();                             // 连接掉了，别空转
+        m_retry->abort();
+        m_modbusButton->setText(QStringLiteral("开始轮询"));
+        updateModbusLabel();
+    }
+}
+
+void MainWindow::onModbusDecoded(const ModbusFrame &frame)
+{
+    // 收到从站响应（正常帧或异常帧都算"回应了"）→ 结束本轮，取消未发的重发
+    // 地址不符的是别的从站，不当作本轮响应
+    if (frame.addr == static_cast<quint8>(m_modbusAddr->value()))
+        m_retry->onResponse();
+
+    if (frame.exception) {
+        ++m_pollErrors;
+        ui->statusbar->showMessage(
+            QStringLiteral("Modbus 异常响应：从站 %1 功能码 0x%2 异常码 0x%3")
+                .arg(frame.addr)
+                .arg(frame.func, 2, 16, QLatin1Char('0'))
+                .arg(frame.exCode, 2, 16, QLatin1Char('0')), 6000);
+    } else {
+        ++m_pollFrames;
+    }
+    updateModbusLabel();
+}
+
+void MainWindow::updateModbusLabel()
+{
+    if (!m_modbusStatus)
+        return;
+    const QString link = m_serial->isOpen()
+                             ? QStringLiteral("串口 %1").arg(m_serial->portName())
+                             : (m_tcp->isConnected() ? QStringLiteral("TCP %1").arg(m_tcp->peer())
+                                                     : QStringLiteral("未连接"));
+    const QString proto = m_mbapMode ? QStringLiteral("TCP/MBAP") : QStringLiteral("RTU");
+    m_modbusStatus->setText(
+        QStringLiteral("%1 · %2 %3 · 地址 %4 寄存器 %5 · 正常 %6 · 异常/坏帧 %7 · 重发 %8 超时 %9 · 最近值 %10")
+            .arg(m_pollTimer && m_pollTimer->isActive() ? QStringLiteral("轮询中")
+                                                        : QStringLiteral("已停止"))
+            .arg(link)
+            .arg(proto)
+            .arg(m_modbusAddr->value())
+            .arg(m_modbusReg->value())
+            .arg(m_pollFrames)
+            .arg(m_pollErrors)
+            .arg(m_pollResends)
+            .arg(m_pollTimeouts)
+            .arg(m_lastValue >= 0 ? ModbusRtuParser::formatValue(m_lastValue)
+                                  : QStringLiteral("--")));
+}
+
 // ---------- 主动查询一帧 ----------
 
 void MainWindow::on_searchButton_clicked()
 {
-    // 两个数据源都遵循"收到任意字节立即补发一帧"的约定；
-    // TCP 模式下 AOSimulator 不响应下行字节，但发送本身无害
-    if (m_serial->isOpen()) {
-        m_pendingLog = true;
-        m_serial->write("?");
-    } else if (m_tcp->isConnected()) {
-        m_pendingLog = true;
-        m_tcp->send("?");
-        // 模拟器是单向广播，不理会下行字节；下一帧自然到达时照样入库
-        ui->statusbar->showMessage(
-            QStringLiteral("已发送查询字节，下一帧到达即入库（模拟器不响应下行）"), 4000);
-    } else {
+    // Modbus 模式下"查询一次"= 发一帧 03 请求，响应到达后入一条库
+    if (!m_serial->isOpen() && !m_tcp->isConnected()) {
         ui->statusbar->showMessage(QStringLiteral("串口/TCP 均未连接"), 3000);
+        return;
     }
+    m_pendingLog = true;
+    sendModbusPoll();
+    ui->statusbar->showMessage(QStringLiteral("已发送 03 请求，响应到达即入库"), 3000);
 }
 
 // 4 位定宽显示（12 位 ADC 最大 4095），像仪表一样零填充，位数变化时单位不会左右跳
-// （实现挪进 FrameParser::formatValue，逻辑类可测）
+// （实现挪进 ModbusRtuParser::formatValue，逻辑类可测）
 
 // ---------- 收数据与切帧 ----------
 
@@ -625,14 +914,20 @@ void MainWindow::onReadyRead()
 
 void MainWindow::onFrameParsed(qint64 value)
 {
+    // 联调开关：AO_MODBUS_DEBUG=1 时把每帧打到 stderr，无头模式也能验证链路
+    if (qEnvironmentVariableIsSet("AO_MODBUS_DEBUG")) {
+        fprintf(stderr, "[modbus] value=%lld\n", static_cast<long long>(value));
+        fflush(stderr);
+    }
+
     m_lastValue = value;
-    ui->AONumber->setText(FrameParser::formatValue(value));
+    ui->AONumber->setText(ModbusRtuParser::formatValue(value));
 
     // 仅"查询一次"请求的下一帧才入库 + 刷新 AONumber_2
     if (m_pendingLog) {
         m_pendingLog = false;
         insertRecord(value);
-        ui->AONumber_2->setText(FrameParser::formatValue(value));
+        ui->AONumber_2->setText(ModbusRtuParser::formatValue(value));
     }
 
     // ---- IoT 上行：每帧一条 MQTT 消息（离线时自动进缓存，重连补发）----
@@ -722,7 +1017,7 @@ void MainWindow::on_stressButton_clicked()
                 v = qBound(qint64(0), qint64(2048 + 1600 * qSin(t) + 200 * qSin(t * 7.3)), qint64(4095));
                 addSample(v);
             }
-            ui->AONumber->setText(FrameParser::formatValue(v));  // 压测时大数字也跟着跳
+            ui->AONumber->setText(ModbusRtuParser::formatValue(v));  // 压测时大数字也跟着跳
         });
     }
 

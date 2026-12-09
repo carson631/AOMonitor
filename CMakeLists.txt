@@ -17,8 +17,8 @@ qt_add_executable(AoMonitor
     theme.qrc
     waveformglwidget.cpp
     waveformglwidget.h
-    frameparser.cpp
-    frameparser.h
+    modbusrtu.cpp
+    modbusrtu.h
     tcpclient.cpp
     tcpclient.h
     mqttclient.cpp
@@ -108,6 +108,18 @@ target_include_directories(aomonitor_tcp_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DI
 aomonitor_deploy_qt(aomonitor_tcp_tests)
 add_test(NAME aomonitor_tcp_tests COMMAND aomonitor_tcp_tests)
 
+# Modbus RTU 解析器测试：CRC16 标准向量 / 组帧 / 03/04/06 响应 / 异常帧 /
+# 半包重组 / 多帧粘连 / 前导噪声 / 坏 CRC / 静默超时失步恢复
+qt_add_executable(aomonitor_modbus_tests
+    tests/test_modbusrtu.cpp
+    modbusrtu.cpp
+    modbusrtu.h
+)
+target_link_libraries(aomonitor_modbus_tests PRIVATE Qt6::Core Qt6::Test)
+target_include_directories(aomonitor_modbus_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+aomonitor_deploy_qt(aomonitor_modbus_tests)
+add_test(NAME aomonitor_modbus_tests COMMAND aomonitor_modbus_tests)
+
 # MQTT 上报测试：编解码单测 + FakeBroker（QTcpServer 真实环回）测
 # 连接/PUBACK/重传 DUP/离线缓存补发/遗嘱字段/拔线重连
 qt_add_executable(aomonitor_mqtt_tests
@@ -124,7 +136,7 @@ add_test(NAME aomonitor_mqtt_tests COMMAND aomonitor_mqtt_tests)
 # app 目录的 platforms\ 搜索优先级最高，里面只有 qwindows.dll，
 # 不补 QT_PLUGIN_PATH 就会找不到 qoffscreen.dll 直接 fail-fast。
 if(WIN32 AND _qt_plugin_dir)
-    set_tests_properties(aomonitor_tests aomonitor_tcp_tests aomonitor_mqtt_tests PROPERTIES
+    set_tests_properties(aomonitor_tests aomonitor_tcp_tests aomonitor_modbus_tests aomonitor_mqtt_tests PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_PLUGIN_PATH=${_qt_plugin_dir}")
 endif()
 
