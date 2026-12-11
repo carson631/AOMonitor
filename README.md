@@ -1,7 +1,7 @@
 # AoMonitor — STM32 光照强度采集上位机
 
 基于 **Qt 6 / Widgets** 的桌面采集上位机，配套 STM32F103C8T6 光敏采集节点：实时显示 ADC 光照值、绘制滚动波形、按需存库、导出 CSV。
-界面为深色仪表盘风格（QSS 主题化），并内置一条 **OpenGL + GLSL 着色器** 的波形渲染路径，与 QtCharts 并排跑同一份数据做性能对比。
+界面为深色仪表盘风格（QSS 主题化）。波形有两条渲染路径：**QtCharts（缓冲 + 降采样 + 30Hz 重绘）** 与 **OpenGL + GLSL 着色器（环形 VBO + 60Hz）**，并排跑同一份数据做性能对比。
 
 **五种数据源**共用一套解析/显示/入库管线：
 
@@ -40,7 +40,7 @@
 | **打开 / 关闭串口** | 同一按钮二次点击为关闭；失败按错误类型给提示（`PermissionError` → 被其他程序占用，`DeviceNotFoundError` → 设备已拔出） |
 | **连接状态胶囊** | 右上角圆点 + 文字实时反映连接状态（绿点=已连接），按钮同步变红显示「关闭串口」 |
 | **实时数值** | 大号等宽数字显示每帧光照值（12 位 ADC，0~4095，四位定宽零填充，位数变化时不抖动），约 5 帧/秒 |
-| **滚动波形** | QtCharts `QLineSeries`，横轴窗口固定 300 点，满后整体左滚（示波器手感），纵轴 0~4095 |
+| **滚动波形** | 采样只进环形缓冲，图表按固定 30Hz 取快照 + 桶内极值降采样后 `replace()`；横轴窗口固定 300 点（示波器手感），纵轴 0~4095。见[「把 QtCharts 移出关键路径」](#波形渲染把-qtcharts-移出关键路径) |
 | **OpenGL 双路对比** | 并排一个 `QOpenGLWidget` 波形（VAO + VBO + GLSL），同一份数据、各自卡片脚注显示 fps 与单帧耗时；「压测」按钮三档调节数据率 |
 | **查询一次** | 向上位机发一个字节，STM32 收到任意字节立即补发一帧 → 立刻刷新查询值并写入数据库 |
 | **按需入库** | SQLite 单文件 `ao_data.db`，**只有点「查询一次」的那一帧才入库**，200 ms 自动帧不落库，避免刷屏 |
@@ -68,6 +68,10 @@
 
 > 数据源切到 **UDP 多通道**：上方一条 12 s 时间窗曲线（X 轴是报文时间戳，不是到达顺序），下方 8 行通道表给出最新值、丢包/乱序计数，配合 SPSC + 线程池做并发加工。
 
+![MQTT 多设备分线](docs/mqtt-multidevice.png)
+
+> 数据源切到 **IoT 上报 · MQTT**：订阅 `ao/#` 后按 `device` 分线（一台设备一条曲线、一个图例项），四台设备共用一条 0~12 s 时间轴；网关卡片同时仍可发布 `ao/gateway/light`。
+
 ---
 
 ## 界面主题怎么做的
@@ -92,18 +96,64 @@
 
 ---
 
-## OpenGL 波形 vs QtCharts（同一份数据的双路对比）
+## 波形渲染：把 QtCharts 移出关键路径
 
-界面上并排放了两个波形控件，**吃完全相同的采样数据**，用来量化两条渲染路径的差距：
+### 先说结论（同一台机器，压测「高」档 ≈ 25 000 点/秒）
+
+| | 旧实现（每点 append） | 现在（缓冲 + 固定 30Hz 重绘） |
+|---|---|---|
+| 采样率 | 25 000/s 灌进来 | 25 048/s 入缓冲 |
+| QtCharts 数据维护 | **271 ms/帧**（事件循环被堵死） | **0.9~1.5 ms/次**（30Hz 才做一次） |
+| 实际绘制点数 | 300（但每次都 append+remove） | 300（窗口内取快照，只画 1 遍） |
+| OpenGL 侧 fps | **1.7~3.6 fps**（抢不到主线程） | **62 fps**（满帧） |
+
+旧实现在中/高档两条波形会一起掉到个位数，原因不是 GPU 慢，而是**同一个 UI 线程里每来一个点就 `QLineSeries::append()` + `removePoints(0,1)`**：前者维护内部索引并发信号，后者 O(n) 搬移，25000 点/秒就是每秒 25000 次这种操作 —— 换什么显卡都没用。
+
+### 现在的三层结构
+
+```
+采样/接收 ──► SeriesBuffer::push()   O(1)、零分配、满了覆盖最老
+                     │
+                     ▼（30Hz 定时器，可用 AO_DRAW_FPS 改）
+             时间窗裁剪 → 桶内极值降采样 → QLineSeries::replace(一次)
+                     │
+                     ▼
+            数据库：攒 500ms → 单事务 execBatch
+```
+
+| 层 | 位置 | 关键点 |
+|---|---|---|
+| 采样 | `seriesbuffer.h/.cpp` | 定容环形缓冲（2 的幂容量 + 位与取模），`push` 只写一个槽，满则覆盖并累加 `dropped` |
+| 重绘 | `MainWindow::redrawCharts()` | 单一定时器（默认 33 ms ≈ 30 fps），按数据源分派单通道 / MQTT 多设备 / UDP 8 通道 |
+| 降采样 | `Decimate::window()` | 点数超过预算时按桶取**最小值和最大值**（示波器常用），尖峰不会被抽掉；`Stride` 模式用于"要看真实采样点"的场景 |
+| 入库 | `flushMultiDb()` | 逐帧 `prepare()+exec()` → 攒批 + 一个事务 + `execBatch()` |
+| 视图 | `QChartView` | `DontSavePainterState \| DontAdjustForAntialiasing`，省掉每次重绘的 painter 状态往返 |
+
+**点数预算按像素算**：一个采样点对一到两个像素就够了（`plotBudget()` 取绘图区宽度），画超过像素数在屏幕上看不出差别，纯粹是浪费 CPU。
+
+### 为什么不是"简单少画几个点"
+
+等间隔抽样会把毛刺抽掉，示波器上看不出真实峰值。桶内极值法每个桶保留 min/max 两个点，输出仍然 ≤ 预算，但**尖峰一定在**。这条规则有测试守着：
+
+```cpp
+// tests/test_seriesbuffer.cpp
+void TestSeriesBuffer::minMaxKeepsSpike()   // 10000 点里只有 1 个尖峰，降采样后必须还在
+void TestSeriesBuffer::minMaxRespectsBudgetAndStaysSorted()  // 点数 ≤ 预算、x 单调不减
+void TestSeriesBuffer::pushIsConstantTime() // 10 万点入队，防 O(n) 退化回归
+```
+
+![压测高档：采样 25k/s，图表仍 30fps](docs/stress-high.png)
+
+> 脚注里 `采样 25048.2/s　绘制 300 点　30.8 fps　送图 1.35 ms` 就是解耦后的状态：采样率是采样率，绘制是绘制，两个数字不再互相绑架。
+
+### OpenGL 那条路（对照用，仍是 60Hz 固定节拍）
 
 | 分组 | 实现 | 每帧做什么 |
 |---|---|---|
-| QtCharts（CPU 光栅化） | `QLineSeries` + `QChartView` | 每个点一个绘图项，`append` / `removePoints` 维护内部索引，CPU 逐段光栅化 |
+| QtCharts（CPU 光栅化） | `QLineSeries` + `QChartView` | 30Hz 一次 `replace()`，只画降采样后的点 |
 | OpenGL（GPU + 着色器） | `QOpenGLWidget` + VBO + GLSL 330 | 点写进环形缓冲，`glBufferSubData` 只传增量，`glDrawArrays` 一次画完 |
 
-![双路波形对比](docs/gl-vs-chart.png)
-
-### 实现要点（`waveformglwidget.h/.cpp`）
+实现要点（`waveformglwidget.h/.cpp`）：
 
 - **3.3 Core Profile + VAO**：`initializeGL()` 里编译 shader、建 VAO/VBO，`paintGL()` 里只绑定 + 画
 - **环形顶点缓冲**：65536 个 `vec2`（512 KB），x 分量固定为槽位号，数据只覆盖 y
@@ -111,33 +161,27 @@
 - **坐标变换在顶点着色器**：`(槽位 - u_left) / u_span` 映射到 NDC，滚动时只改 uniform，不重建顶点
 - **跨尾绘制**：可见窗口跨过缓冲尾时，第二段整体 `+65536` 后直接接在第一段后面，两次 `glDrawArrays`
 - **线宽**：Core profile 下 `glLineWidth > 1` 不可靠，用三次 `u_yOffset` 微偏移叠出约 2.5 px；边缘靠 4× MSAA
-- **60 Hz 固定节拍重绘**：滚动动画与数据到达解耦，数据停 800 ms 后自动停表，不空转
-- **背景网格**：第二套最简着色器（顶点已是 NDC，`gl_Position = vec4(aPos, 0, 1)`）+ 静态 VBO（5 横 6 竖 `GL_LINES`），每帧只多一次 draw call，视觉上与左侧 QtCharts 的网格对齐
-
-### 实测数据（AMD Radeon 780M / Windows 11 / Qt 6.8.3）
-
-| 压测档位 | 数据率 | QtCharts | OpenGL |
-|---|---|---|---|
-| 关 | 串口 5 帧/秒 | 5 fps / <1 ms | 5 fps / 0.02 ms |
-| 低 | ≈ 2 000 点/秒 | 67~73 fps / **6.2~6.6 ms/帧** | 55~63 fps / **0.022~0.024 ms/帧** |
-| 中 | ≈ 3 000 点/秒（60 点/批） | 30 fps / **25 ms/帧** | 24 fps（被拖住） |
-| 高 | ≈ 25 000 点/秒（500 点/批） | 4.5 fps / **210 ms/帧** | 4 fps（被拖住） |
-
-**结论要说清楚**：单帧成本差 **300 倍以上**（6.2 ms vs 0.022 ms），但中/高档两边 fps 会一起掉——因为两个控件在**同一个 UI 线程**，QtCharts 每帧占 25~210 ms 把事件循环堵死，GPU 那条路根本没机会提交。
-
-这正是最该记住的一点：**换 GPU 只解决了"画"，没解决"数据维护 + 事件循环阻塞"**。真要撑住高采样率，得把 QtCharts 移出关键路径（不画、降采样、或换掉），否则 GPU 再快也被拖平。
+- **背景网格**：第二套最简着色器 + 静态 VBO（5 横 6 竖 `GL_LINES`），每帧只多一次 draw call
 
 ### 无人值守自测
 
 ```bash
-# 启动即开压测、每秒打印帧率、6 秒后退出
-AO_SELFTEST=6 AO_STRESS_LEVEL=1 ./AoMonitor.exe
+# 启动即开压测、每秒打印"采样率/绘制点数/重绘 fps/送图耗时"、6 秒后退出
+AO_SELFTEST=6 AO_STRESS_LEVEL=3 ./AoMonitor.exe
 
 # 顺便抓图（窗口整图 + GL 控件单独一帧）
-AO_SELFTEST=6 AO_STRESS_LEVEL=1 AO_SCREENSHOT=D:/tmp/shot.png ./AoMonitor.exe
+AO_SELFTEST=6 AO_STRESS_LEVEL=3 AO_SCREENSHOT=D:/tmp/shot.png ./AoMonitor.exe
+
+# 重绘频率可调（1~120，默认 30）
+AO_DRAW_FPS=60 ./AoMonitor.exe
 ```
 
-`AO_STRESS_LEVEL`：1 低 / 2 中 / 3 高。手动用时点「压测」按钮循环切档。
+`AO_STRESS_LEVEL`：1 低（≈2k 点/秒）/ 2 中（≈3k）/ 3 高（≈25k）。手动用时点「压测」按钮循环切档。
+日志形如：
+
+```
+[selftest] 采样=25048/s  绘制=300 点/30.8 fps/1.35 ms  QtCharts视图=30.8 fps  OpenGL=63.1 fps/0.032 ms
+```
 
 ---
 
@@ -403,10 +447,10 @@ MBAP 响应喂 RTU 解析器；超时首帧/收到响应取消/重发耗尽/abor
 | 分流 | 按 ch push 到 8 个 `SPSCQueue`（原子 head/tail，满则丢不阻塞） |
 | 加工 | 8 worker 各自私有 `MultiChannelProcessor`：范围 0~4095 + 死区 + 滑动均值/峰谷/差分/lux |
 | 时基对齐 | `TimeAligner` 按 ts 把同刻多通道聚成快照，与到达顺序解耦 |
-| 显示 | 8 条曲线（X 轴=报文 ts，12s 滚动窗）+ 8 行统计表，1s 刷表 |
+| 显示 | 8 条曲线（X 轴 = 相对窗口左端的 0~12 s，用报文统一时标对齐）+ 8 行统计表，1s 刷表；曲线同样走 30Hz 缓冲重绘 |
 
 ![UDP 8 通道并发采集](docs/udp-multichannel.png)
-| 保存 | SQLite `multich_log(ts,ch,value,mean,peak,minv,diff,lux)`，可导出 CSV |
+| 保存 | SQLite `multich_log(ts,ch,value,mean,peak,minv,diff,lux)`；攒 500 ms 后单事务 `execBatch()` 提交（不是每帧一次 `prepare/exec`），可导出 CSV |
 
 界面「多通道光敏采集 · UDP」卡片：设端口（默认 9001）、死区、窗口、lux 满程，点【启动采集】即监听 `0.0.0.0:端口`。
 
@@ -514,7 +558,7 @@ sudo usermod -aG dialout $USER
 | 打开串口报「被其他程序占用」 | 串口被独占。关掉串口调试助手（UWP 版关窗不退出进程，需任务管理器结束）、另一份本程序实例、虚拟机 USB 直通 |
 | 串口打开但一帧都收不到 | 波特率不匹配（本机固件应为 9600）；或 TX/RX 接反 |
 | 数值恒为 0 或 4095 | AO 未接线 / 光敏模块供电异常；用万用表量 AO 对 GND 电压应在 0~3.3V 变化 |
-| 波形不动 | 横轴窗口未跟随数据平移（QtCharts 横轴是真实数值，必须 `setRange(min, min+299)` 整体平移，只改一头会导致新数据落在可视范围外） |
+| 波形不动 | ① 数据没进缓冲（数据源没连/没点轮询）；② 单通道横轴窗口必须 `setRange(min, min+299)` 整体平移，只改一头新数据就落在可视范围外；③ 看脚注「采样 N/s」，为 0 就是没数据 |
 | Linux 打开串口 `Permission denied` | 未加 `dialout` 组或未重新登录 |
 | TCP「连接被拒绝」 | AOSimulator 没启动或端口不对（默认 9000）；同机环回不受防火墙影响，跨机需放行入站 |
 | 新构建目录里 exe 起不来：`无法定位程序输入点 _Z11qt_assert_xPKcS0_S0_i`，退出码 `0xc0000139` | exe 旁没有 Qt DLL，Windows 沿 PATH 命中了 `C:\Program Files\010 Editor` 自带的 Qt **6.4.3**（系统 PATH 恒在用户 PATH 前，调顺序无用）。`CMakeLists.txt` 已给每个可执行目标挂 POST_BUILD `windeployqt`，**构建一次即可**；只跑 ctest 不构建就会踩这个 |

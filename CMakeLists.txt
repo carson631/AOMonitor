@@ -38,6 +38,8 @@ qt_add_executable(AoMonitor
     timealigner.h
     udppipeline.cpp
     udppipeline.h
+    seriesbuffer.cpp
+    seriesbuffer.h
 )
 
 qt_add_translations(
@@ -179,11 +181,23 @@ target_include_directories(aomonitor_seqpipeline_tests PRIVATE ${CMAKE_CURRENT_S
 aomonitor_deploy_qt(aomonitor_seqpipeline_tests)
 add_test(NAME aomonitor_seqpipeline_tests COMMAND aomonitor_seqpipeline_tests)
 
+# 采样缓冲 + 降采样测试：环形回绕顺序/丢弃计数/时间窗裁剪/桶内极值保尖峰/
+# 抽样上限与 x 单调性/入队 O(1)。渲染脱离主线程的前提就是这个类足够"笨"。
+qt_add_executable(aomonitor_seriesbuffer_tests
+    tests/test_seriesbuffer.cpp
+    seriesbuffer.cpp
+    seriesbuffer.h
+)
+target_link_libraries(aomonitor_seriesbuffer_tests PRIVATE Qt6::Core Qt6::Test)
+target_include_directories(aomonitor_seriesbuffer_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+aomonitor_deploy_qt(aomonitor_seriesbuffer_tests)
+add_test(NAME aomonitor_seriesbuffer_tests COMMAND aomonitor_seriesbuffer_tests)
+
 # 两个测试都用 offscreen 平台跑（无需显示器）。注意 windeployqt 部署后，
 # app 目录的 platforms\ 搜索优先级最高，里面只有 qwindows.dll，
 # 不补 QT_PLUGIN_PATH 就会找不到 qoffscreen.dll 直接 fail-fast。
 if(WIN32 AND _qt_plugin_dir)
-    set_tests_properties(aomonitor_tests aomonitor_tcp_tests aomonitor_modbus_tests aomonitor_mqtt_tests aomonitor_multichannel_tests aomonitor_seqpipeline_tests PROPERTIES
+    set_tests_properties(aomonitor_tests aomonitor_tcp_tests aomonitor_modbus_tests aomonitor_mqtt_tests aomonitor_multichannel_tests aomonitor_seqpipeline_tests aomonitor_seriesbuffer_tests PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_PLUGIN_PATH=${_qt_plugin_dir}")
 endif()
 

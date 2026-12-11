@@ -10,6 +10,7 @@ SequenceChecker::SequenceChecker(int window)
 void SequenceChecker::reset()
 {
     m_expected = 0;
+    m_primed = false;
     m_seen.fill(false, m_window);
     m_lost = m_outOfOrder = m_duplicate = m_inOrder = m_jump = 0;
     for (int i = 0; i < 8; ++i) {
@@ -31,6 +32,19 @@ void SequenceChecker::slide()
 SequenceChecker::Result SequenceChecker::push(quint64 seq)
 {
     Result r;
+
+    // 第一个样本只用来定基准：接收端往往比发送端起得晚，若硬从 0 起算，
+    // 启动前发出的帧会全部被统计成"丢包"（实测一次 361 个假丢包）
+    if (!m_primed) {
+        m_primed = true;
+        m_expected = seq;
+        m_seen.fill(false);
+        m_seen[0] = true;
+        r.verdict = Verdict::InOrder;
+        ++m_inOrder;
+        slide();
+        return r;
+    }
 
     if (seq < m_expected) {
         // 已在窗口左端之前 → 迟到/重复

@@ -24,6 +24,7 @@ private slots:
     void receiverBadCrcIsolated();
     // sequencechecker
     void seqInOrder();
+    void seqStartsFromFirstSample();
     void seqOutOfOrderAndDuplicate();
     void seqLostJump();
     void seqLatestWins();
@@ -124,6 +125,26 @@ void TestSeqPipeline::seqInOrder()
     }
     QCOMPARE(c.inOrder(), qint64(8));
     QCOMPARE(c.lost(), qint64(0));
+}
+
+void TestSeqPipeline::seqStartsFromFirstSample()
+{
+    // 接收端比发送端起得晚是常态：首个样本序号很可能不是 0。
+    // 若硬从 0 起算，启动前发出的帧全会被统计成"丢包"（实测一次 361 个假丢包）。
+    SequenceChecker c(16);
+    auto r = c.push(361);
+    QCOMPARE(r.verdict, SequenceChecker::Verdict::InOrder);
+    QCOMPARE(c.lost(), qint64(0));           // 首样本之前的号不算丢
+    QCOMPARE(c.expected(), quint64(362));
+
+    QCOMPARE(c.push(362).verdict, SequenceChecker::Verdict::InOrder);
+    QCOMPARE(c.push(363).verdict, SequenceChecker::Verdict::InOrder);
+    QCOMPARE(c.lost(), qint64(0));
+
+    // 定基准之后，真正的缺口照常算（超出窗口视为跳变 + 丢包）
+    auto jump = c.push(400);
+    QCOMPARE(jump.verdict, SequenceChecker::Verdict::Jump);
+    QVERIFY(c.lost() > 0);
 }
 
 void TestSeqPipeline::seqOutOfOrderAndDuplicate()

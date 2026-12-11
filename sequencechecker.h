@@ -55,6 +55,8 @@ private:
 
     int      m_window;
     quint64  m_expected = 0;            // 窗口左端（下一个按序期望号）
+    // 首个样本到达前的序号未知：从它起算，否则"从 0 开始"会把启动前发送的帧全算成丢包
+    bool     m_primed   = false;
     QVector<bool> m_seen;               // 窗口内已收位图
     qint64   m_lost = 0;
     qint64   m_outOfOrder = 0;

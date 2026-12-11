@@ -5,12 +5,14 @@
 #include <QMap>
 #include <QMainWindow>
 #include <QSerialPort>
+#include <QVariantList>
 #include <QtCharts/QChart>
 #include <QtCharts/QLineSeries>
 #include <QtCharts/QValueAxis>
 
 #include "modbusrtu.h"
 #include "multichannel.h"
+#include "seriesbuffer.h"
 #include "udpreceiver.h"
 #include "udppipeline.h"
 
@@ -22,6 +24,7 @@ QT_END_NAMESPACE
 
 class WaveformGLWidget;
 class QTimer;
+class QChartView;
 class ModbusRtuParser;
 class TcpClient;
 class MqttClient;
@@ -78,8 +81,16 @@ private:
     void initDatabase();                // 打开 SQLite + 建表（仅启动时一次）
     void insertRecord(qint64 value);    // 写一条记录
 
-    void addSample(qint64 value);       // 同一份数据同时喂给 QtCharts 与 OpenGL 波形
+    void addSample(qint64 value);       // 同一份数据同时喂给 QtCharts 缓冲与 OpenGL 波形
     void updatePerfLabel();             // 刷新两侧卡片的帧率/耗时文字
+
+    // ---- 数据与渲染解耦：采样只写环形缓冲，绘制由固定频率定时器统一驱动 ----
+    void redrawCharts();                // 图表唯一入口：取快照 → 降采样 → replace()
+    int  redrawSingle();                // 单通道（串口/TCP/Modbus）
+    int  redrawMqtt();                  // MQTT 多设备
+    int  redrawMulti();                 // UDP 8 通道
+    int  plotBudget(int fallback) const;// 按绘图区像素宽算"最多画多少点"
+    void flushMultiDb();                // 多通道入库：攒批 + 单事务 + execBatch
     void setConnectionUi(bool connected, const QString &detail);   // 状态胶囊 + 打开按钮联动
     void setSourceUi(int index);        // 数据源切换：5 项联动（控件组 + 显示区卡片）
     void initSourceExtras();            // 设备卡补充控件：Modbus 链路选择 + 非链路源提示标签
@@ -115,9 +126,22 @@ private:
     QValueAxis  *m_axisY  = nullptr;
     qint64 m_pointCount = 0;
 
+    // ---- 采样缓冲：数据路径只碰这里，一次 push 是 O(1)、零分配 ----
+    // 单通道 ts = 采样序号（沿用"300 点窗口"语义）；UDP/MQTT ts = 报文毫秒时标
+    SeriesBuffer m_singleBuf{ 8192 };
+    SeriesBuffer m_mcBuf[8];
+    QMap<QString, SeriesBuffer> m_mqttBuf;   // 设备名 → 缓冲区（与曲线同序）
+    QTimer *m_drawTimer = nullptr;           // 固定 30Hz（可用 AO_DRAW_FPS 改）批量重绘
+    bool    m_dirtySingle = false;
+    bool    m_dirtyMqtt   = false;
+    bool    m_dirtyMc[8]  = { false };
+    qint64  m_mcDrawnTs[8] = { 0 };          // 上次已画的最后时标，没新数据就不重画
+    qint64  m_mcDrawnOrigin = -1;            // 上次绘制用的窗口左端（窗口滑动时所有曲线都要重画）
+    QChartView *m_mcChartView = nullptr;
+    QValueAxis *m_mcAxisX     = nullptr;
+
     // ---- MQTT 数据源：每台设备一条曲线（多设备上报必须分线，混一条没有物理意义） ----
     QMap<QString, QLineSeries *> m_mqttSeries;   // 设备名 → 曲线（QMap 有序，图例顺序稳定）
-    double m_mqttBaseTs = -1.0;                  // 首帧绝对时间(ms)，作相对 X 轴零点
     bool m_pendingLog = false;          // 点了"查询一次"后置位：下一帧解析成功即入库
 
     WaveformGLWidget *m_glWidget = nullptr;
@@ -138,15 +162,24 @@ private:
     QTimer      *m_mqttLabelTimer = nullptr;   // 状态行 1s 刷新一次，避免每帧 setText
     int          m_mqttPublished = 0;         // broker 已确认（PUBACK）的消息数
 
-    // 帧率统计
-    QElapsedTimer m_chartTimer;
-    QElapsedTimer m_ingestTimer;        // 计时：QtCharts 的单点入列成本
-    qint64 m_chartUs     = 0;           // 本统计窗口内图表数据处理累计耗时（微秒）
-    int    m_chartFrames = 0;
-    double m_chartFps    = 0.0;
-    double m_chartMs     = 0.0;         // QtCharts 每帧平均数据处理耗时
-    double m_glFps       = 0.0;
-    double m_glMs        = 0.0;
+    // 帧率/吞吐统计（全部在重绘侧统计，与采样路径无关）
+    QElapsedTimer m_chartTimer;         // 视图 Paint 计数窗口
+    QElapsedTimer m_rateTimer;          // 采样率 / 重绘率统计窗口
+    int    m_paintFrames  = 0;
+    double m_viewFps      = 0.0;        // 图表 viewport 实际重绘频率
+    qint64 m_samplesIn    = 0;          // 统计窗口内入缓冲的样本数
+    qint64 m_samplesTotal = 0;          // 累计入缓冲样本数
+    int    m_redraws      = 0;          // 统计窗口内重绘次数
+    int    m_drawnPoints  = 0;          // 最近一次提交给 QtCharts 的点数
+    double m_sampleRate   = 0.0;        // 样本/秒
+    double m_drawFps      = 0.0;        // 重绘/秒
+    double m_redrawMs     = 0.0;        // 单次重绘平均耗时
+    double m_glFps        = 0.0;
+    double m_glMs         = 0.0;
+
+    // 多通道入库：攒批 + 单事务 execBatch（逐帧 prepare/exec 会直接拖死主线程）
+    QTimer *m_dbTimer = nullptr;
+    QVector<QVariantList> m_dbPending;
 
     // ---- Modbus RTU 主站轮询 ----
     QGroupBox   *m_modbusCard   = nullptr;

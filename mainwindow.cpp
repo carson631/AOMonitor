@@ -38,6 +38,8 @@ static inline bool mbLinkIsTcp(const QComboBox *c)
 #include <QPushButton>
 #include <QLabel>
 #include <QTableWidget>
+#include <QGraphicsView>
+#include <QGraphicsScene>
 #include <QTableWidgetItem>
 #include <QHeaderView>
 #include <QAbstractItemView>
@@ -131,6 +133,8 @@ MainWindow::MainWindow(QWidget *parent)
     ui->chartArea->setRenderHint(QPainter::Antialiasing);
     ui->chartArea->setFrameShape(QFrame::NoFrame);
     ui->chartArea->setStyleSheet(QStringLiteral("background: transparent; border: none;"));
+    ui->chartArea->setOptimizationFlags(QGraphicsView::DontSavePainterState
+                                        | QGraphicsView::DontAdjustForAntialiasing);
 
     // ---- OpenGL 波形：与 QtCharts 并排，喂同一份数据 ----
     m_glWidget = ui->glArea;
@@ -243,6 +247,25 @@ MainWindow::MainWindow(QWidget *parent)
     // 这里卡片齐了再按当前数据源摆一次显示区（默认只留单通道波形）
     applySourceDisplay(m_sourceIndex);
 
+    // ---- 渲染节拍器：图表不再跟着数据走，而是固定频率统一重绘 ----
+    // 采样只写 SeriesBuffer（O(1) 无分配），这里每 33ms 取一次快照批量 replace()。
+    // 好处：采样率 20kHz 和 20Hz 对主线程的压力几乎一样，QtCharts 永远只画 ~绘图区宽度 个点。
+    int drawFps = qEnvironmentVariableIntValue("AO_DRAW_FPS");
+    if (drawFps < 1 || drawFps > 120)
+        drawFps = 30;
+    m_drawTimer = new QTimer(this);
+    m_drawTimer->setTimerType(Qt::PreciseTimer);
+    m_drawTimer->setInterval(qMax(1, 1000 / drawFps));
+    connect(m_drawTimer, &QTimer::timeout, this, &MainWindow::redrawCharts);
+    m_drawTimer->start();
+    m_rateTimer.start();
+
+    // 多通道入库攒批：500ms 一次事务提交，不再每帧 prepare/exec
+    m_dbTimer = new QTimer(this);
+    m_dbTimer->setInterval(500);
+    connect(m_dbTimer, &QTimer::timeout, this, &MainWindow::flushMultiDb);
+    m_dbTimer->start();
+
     // 无人值守：AO_UDP_PORT=9001 启动即自动绑定 UDP 多通道采集
     const int autoUdpPort = qEnvironmentVariableIntValue("AO_UDP_PORT");
     if (autoUdpPort > 0) {
@@ -280,8 +303,11 @@ MainWindow::MainWindow(QWidget *parent)
         auto *report = new QTimer(this);
         report->setInterval(1000);
         connect(report, &QTimer::timeout, this, [this]() {
-            fprintf(stderr, "[selftest] QtCharts=%.1f fps / %.2f ms    OpenGL=%.1f fps / %.3f ms\n",
-                    m_chartFps, m_chartMs, m_glFps, m_glMs);
+            fprintf(stderr,
+                    "[selftest] 采样=%.0f/s  绘制=%d 点/%.1f fps/%.2f ms  "
+                    "QtCharts视图=%.1f fps  OpenGL=%.1f fps/%.3f ms\n",
+                    m_sampleRate, m_drawnPoints, m_drawFps, m_redrawMs, m_viewFps,
+                    m_glFps, m_glMs);
             fflush(stderr);
         });
         report->start();
@@ -303,6 +329,7 @@ MainWindow::MainWindow(QWidget *parent)
 
 MainWindow::~MainWindow()
 {
+    flushMultiDb();     // 退出前把没落盘的多通道数据补交，别丢最后半秒
     delete ui;          // m_serial 有父对象，不用手动 delete
 }
 
@@ -604,14 +631,17 @@ void MainWindow::applySourceDisplay(int index)
             m_chart->legend()->setVisible(true);        // 图例 = 设备名
             m_chart->legend()->setAlignment(Qt::AlignBottom);
             m_axisX->setLabelsVisible(true);            // MQTT 的 X 是真实时间，标出来
-            m_axisX->setRange(0, 12000);
+            m_axisX->setLabelFormat(QStringLiteral("%.0f s"));
+            m_axisX->setRange(0, 12);                   // 12s 时间窗，单位秒
             m_series->setVisible(false);                // 单通道数据不混进设备时间轴
+            m_dirtyMqtt = true;                         // 让重绘立即按新坐标轴出图
         } else {
             resetMqttSeries();
             m_chart->legend()->hide();
             m_axisX->setLabelsVisible(false);
             m_axisX->setRange(0, 300);
             m_series->setVisible(true);
+            m_dirtySingle = true;
         }
     }
 }
@@ -758,9 +788,6 @@ void MainWindow::onMqttMessage(const QString &topic, const QByteArray &payload)
         obj.value(QStringLiteral("ts")).toString(), Qt::ISODateWithMs);
     if (dt.isValid())
         absMs = double(dt.toMSecsSinceEpoch());
-    if (m_mqttBaseTs < 0.0)
-        m_mqttBaseTs = absMs;
-    const double x = absMs - m_mqttBaseTs;
 
     const qint64 ao = qBound<qint64>(qint64(0),
                                      static_cast<qint64>(aoVal.toDouble()),
@@ -779,6 +806,7 @@ void MainWindow::onMqttMessage(const QString &topic, const QByteArray &payload)
         s = new QLineSeries(m_chart);
         s->setName(dev);
         s->setPen(QPen(colors[m_mqttSeries.size() % 8], 2));
+        s->setUseOpenGL(false);
         m_chart->addSeries(s);
         s->attachAxis(m_axisX);
         s->attachAxis(m_axisY);
@@ -786,18 +814,13 @@ void MainWindow::onMqttMessage(const QString &topic, const QByteArray &payload)
         ui->statusbar->showMessage(
             QStringLiteral("MQTT 设备接入：%1（共 %2 台）").arg(dev).arg(m_mqttSeries.size()), 3000);
     }
-    s->append(x, double(ao));
 
-    // 12s 时间窗：所有设备共用一条 X 轴，只按最新 x 前移
-    const double win = 12000.0;
-    for (QLineSeries *ls : m_mqttSeries) {
-        int drop = 0;
-        while (drop < ls->count() && ls->at(drop).x() < x - win)
-            ++drop;
-        if (drop > 0)
-            ls->removePoints(0, drop);
-    }
-    m_axisX->setRange(qMax(0.0, x - win), qMax(win, x));
+    // 只写该设备的环形缓冲（存绝对时标，绘制时再换算成相对秒），
+    // 12s 淘汰、轴滚动全部挪到 30Hz 重绘里统一做
+    m_mqttBuf[dev].push(qint64(absMs), double(ao));
+    m_dirtyMqtt = true;
+    ++m_samplesIn;
+    ++m_samplesTotal;
 
     m_lastValue = ao;
     ui->AONumber->setText(ModbusRtuParser::formatValue(ao));
@@ -811,7 +834,8 @@ void MainWindow::resetMqttSeries()
         s->deleteLater();
     }
     m_mqttSeries.clear();
-    m_mqttBaseTs = -1.0;
+    m_mqttBuf.clear();
+    m_dirtyMqtt = false;
 }
 
 // ---------- IoT 上报：MQTT 网关 ----------
@@ -1408,9 +1432,13 @@ void MainWindow::initMultiChannelCard()
         m_mcSeries.append(s);
     }
     auto *axisX = new QValueAxis(chart);
-    axisX->setRange(0, 300);
-    axisX->setLabelsVisible(false);
+    axisX->setRange(0, 12);                       // 12s 时间窗，单位秒（相对窗口左端）
+    axisX->setTickCount(7);
+    axisX->setLabelFormat(QStringLiteral("%.0f s"));
+    axisX->setLabelsColor(QColor(0x7f, 0x92, 0xb4));
+    axisX->setLabelsFont(QFont(QStringLiteral("Consolas"), 8));
     axisX->setGridLineVisible(false);
+    m_mcAxisX = axisX;
     auto *axisY = new QValueAxis(chart);
     axisY->setRange(0, 4095);
     axisY->setLabelFormat(QStringLiteral("%d"));
@@ -1427,6 +1455,11 @@ void MainWindow::initMultiChannelCard()
     // 曲线固定 250（无 chart title，绘图区约 200px），剩余纵向空间全给 8 行统计表
     chartView->setFixedHeight(250);
     chartView->setRenderHint(QPainter::Antialiasing);
+    // 视图侧优化：不保存/恢复 painter 状态，省掉每次重绘的栈式状态来回；
+    // 更新模式保持 QtCharts 默认的整块重绘（Minimal 模式在整条曲线滚动时反而会留残影）
+    chartView->setOptimizationFlags(QGraphicsView::DontSavePainterState
+                                    | QGraphicsView::DontAdjustForAntialiasing);
+    m_mcChartView = chartView;
 
     // --- 第三行：8 通道统计表 ---
     m_mcTable = new QTableWidget(MultiChannelProcessor::kChannels, 8, m_mcCard);
@@ -1494,6 +1527,15 @@ void MainWindow::on_udpButton_clicked()
 
 void MainWindow::onPipelineStarted(quint16 port)
 {
+    // 新一轮采集：清掉上一轮的缓冲，避免旧时标把新时间窗拖到左边
+    for (int ch = 0; ch < 8; ++ch) {
+        m_mcBuf[ch].clear();
+        m_dirtyMc[ch] = false;
+        m_mcDrawnTs[ch] = 0;
+        if (ch < m_mcSeries.size())
+            m_mcSeries[ch]->clear();
+    }
+    m_mcDrawnOrigin = -1;
     m_mcRefreshTimer->start();
     m_udpButton->setText(QStringLiteral("停止采集"));
     if (m_sourceIndex == 4)                     // UDP 数据源：胶囊同步为"采集中"
@@ -1505,6 +1547,7 @@ void MainWindow::onPipelineStarted(quint16 port)
 
 void MainWindow::onPipelineStopped()
 {
+    flushMultiDb();                             // 停机即落盘，别等 500ms 定时器
     m_mcRefreshTimer->stop();
     for (int i = 0; i < 8; ++i) m_hasResult[i] = false;
     refreshMultiTable();
@@ -1516,29 +1559,19 @@ void MainWindow::onPipelineStopped()
 
 void MainWindow::onPipelineResult(const UdpChannelResult &r)
 {
-    // 主线程：worker 已完成死区/统计/lux 加工，这里只做入库 + 时基对齐显示
+    // 主线程：worker 已完成死区/统计/lux 加工，这里只做入库入队 + 写环形缓冲。
+    // 注意这里不碰 QLineSeries / QValueAxis —— 那是 30Hz 重绘定时器的事。
     if (r.ch < 0 || r.ch >= 8)
         return;
     m_latestResult[r.ch] = r;                 // 缓存给统计表
     m_hasResult[r.ch] = true;
-    insertMultiRecord(r.ch, r.raw, r.stats);
 
-    if (r.ch >= m_mcSeries.size())
-        return;
-    QLineSeries *s = m_mcSeries[r.ch];
-    // X 轴用报文统一时标 ts（毫秒），不再用到达点计数 —— 图真正跟着时间走
-    const qreal x = qreal(r.ts);
-    s->append(x, r.raw);
-    // 时间窗口：保留最近 12 秒（12000ms），按 ts 淘汰
-    const qreal cutoff = x - 12000.0;
-    while (s->count() > 1 && s->at(0).x() < cutoff)
-        s->removePoints(0, 1);
-    // X 轴范围跟随最新时标滚动
-    if (auto *axis = qobject_cast<QValueAxis *>(s->attachedAxes().value(0))) {
-        axis->setRange(qMax(0.0, cutoff), qMax(12000.0, x));
-        axis->setLabelFormat(QStringLiteral("%.0f"));
-        axis->setLabelsVisible(true);
-    }
+    insertMultiRecord(r.ch, r.raw, r.stats);  // 只是攒进队列，500ms 后批量提交
+
+    m_mcBuf[r.ch].push(r.ts, double(r.raw));  // X 轴用报文统一时标 ts（毫秒）
+    m_dirtyMc[r.ch] = true;
+    ++m_samplesIn;
+    ++m_samplesTotal;
 }
 
 void MainWindow::onPipelineError(const QString &why)
@@ -1560,22 +1593,67 @@ void MainWindow::onUdpBadData(const QString &why)
 void MainWindow::insertMultiRecord(int ch, qint64 value,
                                    const MultiChannelProcessor::ChannelStats &st)
 {
+    // 只入队，不落盘：原来每帧一次 prepare() + exec()，8 通道高频时
+    // 光 SQL 语句编译就能把主线程吃掉几十毫秒；改成排队 + 单事务 execBatch。
+    if (m_dbPending.size() >= 20000)          // 兜底：极端情况下不让内存无限涨
+        return;
+    m_dbPending.append(QVariantList{
+        QDateTime::currentDateTime().toString(Qt::ISODateWithMs),
+        ch, value, st.mean, st.peak, st.minimum, st.diff, st.lux });
+}
+
+void MainWindow::flushMultiDb()
+{
+    if (m_dbPending.isEmpty())
+        return;
     QSqlDatabase db = QSqlDatabase::database();
-    if (!db.isOpen()) return;
+    if (!db.isOpen()) {
+        m_dbPending.clear();
+        return;
+    }
+
+    // 列式绑定 + execBatch：一条预编译语句 + 一个事务提交整批
+    QVariantList ts, ch, value, mean, peak, minv, diff, lux;
+    ts.reserve(m_dbPending.size());
+    ch.reserve(m_dbPending.size());
+    value.reserve(m_dbPending.size());
+    mean.reserve(m_dbPending.size());
+    peak.reserve(m_dbPending.size());
+    minv.reserve(m_dbPending.size());
+    diff.reserve(m_dbPending.size());
+    lux.reserve(m_dbPending.size());
+    for (const QVariantList &row : m_dbPending) {
+        ts.append(row.at(0));
+        ch.append(row.at(1));
+        value.append(row.at(2));
+        mean.append(row.at(3));
+        peak.append(row.at(4));
+        minv.append(row.at(5));
+        diff.append(row.at(6));
+        lux.append(row.at(7));
+    }
+
+    const bool inTx = db.transaction();
     QSqlQuery q(db);
     q.prepare(QStringLiteral(
         "INSERT INTO multich_log (ts, ch, value, mean, peak, minv, diff, lux) "
-        "VALUES (:ts,:ch,:value,:mean,:peak,:minv,:diff,:lux)"));
-    q.bindValue(QStringLiteral(":ts"), QDateTime::currentDateTime().toString(Qt::ISODateWithMs));
-    q.bindValue(QStringLiteral(":ch"), ch);
-    q.bindValue(QStringLiteral(":value"), value);
-    q.bindValue(QStringLiteral(":mean"), st.mean);
-    q.bindValue(QStringLiteral(":peak"), st.peak);
-    q.bindValue(QStringLiteral(":minv"), st.minimum);
-    q.bindValue(QStringLiteral(":diff"), st.diff);
-    q.bindValue(QStringLiteral(":lux"), st.lux);
-    if (!q.exec())
-        ui->statusbar->showMessage(QStringLiteral("多通道入库失败：%1").arg(q.lastError().text()), 5000);
+        "VALUES (?,?,?,?,?,?,?,?)"));
+    q.addBindValue(ts);
+    q.addBindValue(ch);
+    q.addBindValue(value);
+    q.addBindValue(mean);
+    q.addBindValue(peak);
+    q.addBindValue(minv);
+    q.addBindValue(diff);
+    q.addBindValue(lux);
+    if (!q.execBatch()) {
+        ui->statusbar->showMessage(QStringLiteral("多通道批量入库失败：%1").arg(q.lastError().text()), 5000);
+        if (inTx)
+            db.rollback();
+    } else if (inTx) {
+        db.commit();
+    }
+    m_dbPending.clear();
 }
 
 void MainWindow::refreshMultiTable()
@@ -1624,6 +1702,7 @@ void MainWindow::on_exportMultiButton_clicked()
         QStringLiteral("CSV 文件 (*.csv)"));
     if (path.isEmpty()) return;
 
+    flushMultiDb();                             // 先把攒着的行落盘，否则导出会少最后半秒
     QSqlDatabase db = QSqlDatabase::database();
     if (!db.isOpen()) {
         ui->statusbar->showMessage(QStringLiteral("数据库未打开"), 3000);
@@ -1763,20 +1842,161 @@ void MainWindow::onFrameParsed(qint64 value)
 
 void MainWindow::addSample(qint64 value)
 {
-    // QtCharts 路线：每点一个 QGraphicsItem，append/removePoints 都要维护内部索引
-    // 这段耗时是 QtCharts 的固有成本，单独累计出来作为"每帧处理成本"的量化指标
-    m_ingestTimer.start();
-    m_series->append(m_pointCount++, value);
-    if (m_series->count() > 300) {
-        m_series->removePoints(0, m_series->count() - 300);
-        m_axisX->setRange(m_series->at(0).x(),         // 窗口左端 = 最老点的 x
-                          m_series->at(0).x() + 299);  // 右端跟着左移，窗口宽度不变
-    }
-    m_chartUs += m_ingestTimer.nsecsElapsed() / 1000;
+    // 关键改动：这里只做两件事 —— 写环形缓冲、喂 OpenGL。
+    // 不再 m_series->append()（每次 append 都动内部 QVector 并触发信号），
+    // 也不再 removePoints(0,1)（O(n) 搬移）。采样频率再高，这条路径都是常数开销。
+    m_singleBuf.push(m_pointCount++, value);
+    m_dirtySingle = true;
+    ++m_samplesIn;
+    ++m_samplesTotal;
 
-    // OpenGL 路线：只写进环形缓冲，绘制时一次 subData + 一次 drawArrays
+    // OpenGL 路线本来就是环形 VBO 增量上传，保持不变
     if (m_glWidget)
         m_glWidget->appendValue(value);
+}
+
+// ---------- 渲染：固定频率统一重绘（图表的唯一入口） ----------
+
+int MainWindow::plotBudget(int fallback) const
+{
+    // 一个点对一到两个像素就够了，画超过像素数没有意义（屏幕上根本分不出来）
+    const QWidget *v = nullptr;
+    if (m_sourceIndex == 4 && m_mcChartView)
+        v = m_mcChartView->viewport();
+    else
+        v = ui->chartArea->viewport();
+    int w = v ? v->width() : 0;
+    if (w <= 0)
+        w = fallback;
+    return qBound(120, w, 1600);
+}
+
+void MainWindow::redrawCharts()
+{
+    QElapsedTimer t;
+    t.start();
+
+    int drawn = 0;
+    switch (m_sourceIndex) {
+    case 2:  drawn = redrawMqtt();   break;   // MQTT：多设备分线
+    case 4:  drawn = redrawMulti();  break;   // UDP：8 通道
+    default: drawn = redrawSingle(); break;   // 串口 / TCP / Modbus
+    }
+
+    ++m_redraws;
+    if (drawn > 0)
+        m_drawnPoints = drawn;
+    m_redrawMs = double(t.nsecsElapsed()) / 1e6;
+
+    // 500ms 一个统计窗口：采样率、重绘率、单次重绘耗时
+    const qint64 ms = m_rateTimer.elapsed();
+    if (ms >= 500) {
+        m_sampleRate = double(m_samplesIn) * 1000.0 / double(ms);
+        m_drawFps    = double(m_redraws) * 1000.0 / double(ms);
+        m_samplesIn  = 0;
+        m_redraws    = 0;
+        m_rateTimer.restart();
+        updatePerfLabel();
+    }
+}
+
+int MainWindow::redrawSingle()
+{
+    if (!m_series || !m_dirtySingle)
+        return 0;
+    m_dirtySingle = false;
+
+    // 单通道沿用"最近 300 个采样点"的语义（X 是采样序号，不是时间）
+    const int   kWide = 300;
+    const qint64 last = m_singleBuf.lastTs();
+    QVector<QPointF> pts = Decimate::window(m_singleBuf, last - (kWide - 1), last,
+                                            kWide, Decimate::Mode::MinMax);
+    m_series->replace(pts);
+
+    const qreal x0 = pts.isEmpty() ? qreal(last - kWide + 1) : pts.first().x();
+    if (!qFuzzyCompare(m_axisX->min() + 1.0, x0 + 1.0) ||
+        !qFuzzyCompare(m_axisX->max() + 1.0, x0 + kWide - 1 + 1.0)) {
+        m_axisX->setRange(x0, x0 + kWide - 1);
+    }
+    if (m_axisX->labelsVisible())
+        m_axisX->setLabelsVisible(false);
+    return pts.size();
+}
+
+int MainWindow::redrawMqtt()
+{
+    if (m_mqttSeries.isEmpty() || !m_dirtyMqtt)
+        return 0;
+    m_dirtyMqtt = false;
+
+    // 所有设备共享同一个时基：窗口右端用"最新一帧"的绝对时标
+    qint64 newest = 0;
+    for (auto it = m_mqttBuf.constBegin(); it != m_mqttBuf.constEnd(); ++it)
+        newest = qMax(newest, it.value().lastTs());
+    if (newest <= 0)
+        return 0;
+
+    const qint64 kWin = 12000;                       // 12s 时间窗
+    const int budget = plotBudget(600);
+    int drawn = 0;
+    for (auto it = m_mqttSeries.constBegin(); it != m_mqttSeries.constEnd(); ++it) {
+        QVector<QPointF> pts;
+        const auto bit = m_mqttBuf.constFind(it.key());
+        if (bit != m_mqttBuf.constEnd()) {
+            // x 换成"相对窗口左端"的秒数：0~12，刻度好读。
+            // 注意 xOffset 只用窗口左端，不要再叠加首帧基准（会整体平移出屏幕）
+            pts = Decimate::window(bit.value(), newest - kWin, newest, budget,
+                                   Decimate::Mode::MinMax,
+                                   double(newest - kWin), 0.001);
+        }
+        it.value()->replace(pts);
+        drawn += pts.size();
+    }
+
+    // 固定 0~12s：多设备共用一条轴，窗口不足 12s 时也不会被拉伸
+    if (!qFuzzyCompare(m_axisX->min() + 1.0, 1.0) ||
+        !qFuzzyCompare(m_axisX->max() + 1.0, 13.0))
+        m_axisX->setRange(0.0, 12.0);
+    if (!m_axisX->labelsVisible())
+        m_axisX->setLabelsVisible(true);
+    return drawn;
+}
+
+int MainWindow::redrawMulti()
+{
+    if (m_mcSeries.isEmpty())
+        return 0;
+
+    // 8 通道共用一条时间窗：以"所有通道里最新的时标"为右端，
+    // 这样某一路掉线时其它路不会被它的老时标拖住（旧实现各算各的，轴会来回跳）
+    qint64 newest = 0;
+    for (int ch = 0; ch < 8; ++ch)
+        newest = qMax(newest, m_mcBuf[ch].lastTs());
+    if (newest <= 0)
+        return 0;
+
+    const qint64 kWin = 12000;
+    const int budget = plotBudget(400);
+    const qint64 origin = newest - kWin;
+    // 窗口左端在滑动：即使某一路没有新样本，它的 x 坐标（相对窗口左端）也变了，
+    // 必须跟着重画，否则掉线的那一路会"粘"在原位置不动
+    const bool windowMoved = (origin != m_mcDrawnOrigin);
+    int drawn = 0;
+    for (int ch = 0; ch < 8 && ch < m_mcSeries.size(); ++ch) {
+        if (!m_dirtyMc[ch] && !windowMoved && m_mcDrawnTs[ch] == m_mcBuf[ch].lastTs())
+            continue;                                // 这路没新数据、窗口也没动，不重画
+        const QVector<QPointF> pts = Decimate::window(m_mcBuf[ch], origin, newest,
+                                                     budget, Decimate::Mode::MinMax,
+                                                     double(origin), 0.001);
+        m_mcSeries[ch]->replace(pts);
+        m_mcDrawnTs[ch] = m_mcBuf[ch].lastTs();
+        m_dirtyMc[ch] = false;
+        drawn += pts.size();
+    }
+    m_mcDrawnOrigin = origin;
+    if (m_mcAxisX && !qFuzzyCompare(m_mcAxisX->max() + 1.0, 12.0 + 1.0))
+        m_mcAxisX->setRange(0.0, 12.0);              // 固定 0~12s，横轴不抖
+    return drawn;
 }
 
 // ---------- 帧率统计 ----------
@@ -1784,17 +2004,12 @@ void MainWindow::addSample(qint64 value)
 bool MainWindow::eventFilter(QObject *watched, QEvent *event)
 {
     if (watched == m_chartViewport && event->type() == QEvent::Paint) {
-        ++m_chartFrames;
+        ++m_paintFrames;
         const qint64 ms = m_chartTimer.elapsed();
-        if (ms >= 500) {                                // 500ms 一个统计窗口，避免抖动
-            m_chartFps = m_chartFrames * 1000.0 / double(ms);
-            m_chartMs  = m_chartFrames > 0
-                             ? double(m_chartUs) / 1000.0 / double(m_chartFrames)
-                             : 0.0;
-            m_chartFrames = 0;
-            m_chartUs = 0;
+        if (ms >= 500) {
+            m_viewFps = m_paintFrames * 1000.0 / double(ms);
+            m_paintFrames = 0;
             m_chartTimer.restart();
-            updatePerfLabel();
         }
     }
     return QMainWindow::eventFilter(watched, event);
@@ -1805,15 +2020,14 @@ void MainWindow::updatePerfLabel()
     auto num = [](double v) {
         return v >= 10.0 ? QString::number(v, 'f', 1) : QString::number(v, 'f', 2);
     };
-    // 两个卡片脚注各显示自己的数字，视线不用来回跳
-    if (m_sourceIndex == 2) {          // MQTT：X 是真实时间，不是 300 点窗口
-        ui->chartStat->setText(QStringLiteral("12s 时间窗 · %1 台设备　%2 fps　%3 ms/帧")
-                                   .arg(m_mqttSeries.size())
-                                   .arg(num(m_chartFps), num(m_chartMs)));
-    } else {
-        ui->chartStat->setText(QStringLiteral("300 点窗口　%1 fps　%2 ms/帧")
-                                   .arg(num(m_chartFps), num(m_chartMs)));
-    }
+    // "送图"=把这一帧的点交给 QtCharts 的耗时（不含 paint，paint 由视图按需触发）。
+    // 要表达的就是：采样率可以很高，但每次只送 ~绘图区宽度 个点，而且 30Hz 才送一次。
+    const QString feed = m_redrawMs < 0.1
+                             ? QStringLiteral("%1 µs").arg(m_redrawMs * 1000.0, 0, 'f', 1)
+                             : QStringLiteral("%1 ms").arg(m_redrawMs, 0, 'f', 2);
+    ui->chartStat->setText(QStringLiteral("采样 %1/s　绘制 %2 点　%3 fps　送图 %4")
+                               .arg(num(m_sampleRate), QString::number(m_drawnPoints),
+                                    num(m_drawFps), feed));
     ui->glStat->setText(QStringLiteral("300 点窗口　%1 fps　%2 ms/帧")
                             .arg(num(m_glFps), QString::number(m_glMs, 'f', 3)));
 }
