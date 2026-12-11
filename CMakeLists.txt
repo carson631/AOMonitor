@@ -23,6 +23,21 @@ qt_add_executable(AoMonitor
     tcpclient.h
     mqttclient.cpp
     mqttclient.h
+    multichannel.cpp
+    multichannel.h
+    udpreceiver.cpp
+    udpreceiver.h
+    seqproto.cpp
+    seqproto.h
+    seqreceiver.cpp
+    seqreceiver.h
+    sequencechecker.cpp
+    sequencechecker.h
+    spscqueue.h
+    timealigner.cpp
+    timealigner.h
+    udppipeline.cpp
+    udppipeline.h
 )
 
 qt_add_translations(
@@ -132,11 +147,43 @@ target_include_directories(aomonitor_mqtt_tests PRIVATE ${CMAKE_CURRENT_SOURCE_D
 aomonitor_deploy_qt(aomonitor_mqtt_tests)
 add_test(NAME aomonitor_mqtt_tests COMMAND aomonitor_mqtt_tests)
 
+# 多通道 UDP 采集测试：UdpReceiver 文本切帧/半包/连包/坏报文 +
+# MultiChannelProcessor 范围校验/死区/滑动均值/峰谷/差分/lux 换算
+qt_add_executable(aomonitor_multichannel_tests
+    tests/test_multichannel.cpp
+    multichannel.cpp
+    multichannel.h
+    udpreceiver.cpp
+    udpreceiver.h
+)
+target_link_libraries(aomonitor_multichannel_tests PRIVATE Qt6::Core Qt6::Test Qt6::Network)
+target_include_directories(aomonitor_multichannel_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+aomonitor_deploy_qt(aomonitor_multichannel_tests)
+add_test(NAME aomonitor_multichannel_tests COMMAND aomonitor_multichannel_tests)
+
+# SEQ 二进制管线纯逻辑测试：编解码/切帧重同步/序号校验/时基对齐/SPSC。
+qt_add_executable(aomonitor_seqpipeline_tests
+    tests/test_seqpipeline.cpp
+    seqproto.cpp
+    seqproto.h
+    seqreceiver.cpp
+    seqreceiver.h
+    sequencechecker.cpp
+    sequencechecker.h
+    timealigner.cpp
+    timealigner.h
+    spscqueue.h
+)
+target_link_libraries(aomonitor_seqpipeline_tests PRIVATE Qt6::Core Qt6::Test Qt6::Network)
+target_include_directories(aomonitor_seqpipeline_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+aomonitor_deploy_qt(aomonitor_seqpipeline_tests)
+add_test(NAME aomonitor_seqpipeline_tests COMMAND aomonitor_seqpipeline_tests)
+
 # 两个测试都用 offscreen 平台跑（无需显示器）。注意 windeployqt 部署后，
 # app 目录的 platforms\ 搜索优先级最高，里面只有 qwindows.dll，
 # 不补 QT_PLUGIN_PATH 就会找不到 qoffscreen.dll 直接 fail-fast。
 if(WIN32 AND _qt_plugin_dir)
-    set_tests_properties(aomonitor_tests aomonitor_tcp_tests aomonitor_modbus_tests aomonitor_mqtt_tests PROPERTIES
+    set_tests_properties(aomonitor_tests aomonitor_tcp_tests aomonitor_modbus_tests aomonitor_mqtt_tests aomonitor_multichannel_tests aomonitor_seqpipeline_tests PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_PLUGIN_PATH=${_qt_plugin_dir}")
 endif()
 

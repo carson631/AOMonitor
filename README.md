@@ -1,9 +1,19 @@
 # AoMonitor — STM32 光照强度采集上位机
 
-基于 **Qt 6 / Widgets** 的桌面串口上位机，配套 STM32F103C8T6 光敏采集节点：实时显示 ADC 光照值、绘制滚动波形、按需存库、导出 CSV。
+基于 **Qt 6 / Widgets** 的桌面采集上位机，配套 STM32F103C8T6 光敏采集节点：实时显示 ADC 光照值、绘制滚动波形、按需存库、导出 CSV。
 界面为深色仪表盘风格（QSS 主题化），并内置一条 **OpenGL + GLSL 着色器** 的波形渲染路径，与 QtCharts 并排跑同一份数据做性能对比。
 
-下位机固件代码见同级仓库 `STM32-LightSensor`（江协科技 9-2 工程改造：光敏 DO 控蜂鸣器 + AO 上 OLED + AO 串口上报）。
+**五种数据源**共用一套解析/显示/入库管线：
+
+| # | 数据源 | 链路 | 说明 |
+|---|---|---|---|
+| 1 | 串口 | `QSerialPort`，9600-8-N-1 | 直连 CH340 + STM32 |
+| 2 | TCP | `QTcpSocket`，可填主机/端口 | 对接 AOSimulator，或任意按 RTU 帧推流的服务端 |
+| 3 | IoT 上报 · Modbus | 串口 RTU / TCP·RTU / TCP·MBAP 三选一 | 主动轮询从站（本仓库固件就是 Modbus 从站） |
+| 4 | IoT 上报 · MQTT | 订阅 `ao/#` | 多设备按 device 分线，网关卡片兼做发布端 |
+| 5 | UDP 多通道 | 8 通道二进制 SEQ 帧 | 序号校验 + 8 路 SPSC 无锁缓冲 + 线程池并行加工 |
+
+下位机固件代码见同级仓库 `STM32-LightSensor`（江协科技 9-2 工程改造：光敏 DO 控蜂鸣器 + AO 上 OLED + **Modbus RTU 从站**）。
 
 ---
 
@@ -11,7 +21,9 @@
 
 | 版本 | 内容 | 链接 |
 |---|---|---|
-| **v1.1.0**（最新） | 深色界面 + OpenGL 双路波形对比 | [AoMonitor-1.1.0-win64.zip](https://github.com/carson631/AOMonitor/releases/latest) |
+| **v1.3.0**（最新） | 五种数据源（串口/TCP/MQTT/Modbus/UDP）+ UDP 二进制并发管线 + Modbus 主站 | [AoMonitor-1.3.0-win64.zip](https://github.com/carson631/AOMonitor/releases/latest) |
+| v1.2.0 | Modbus RTU 主站 + MQTT 上报 + windeployqt 自部署 | [releases](https://github.com/carson631/AOMonitor/releases) |
+| v1.1.0 | 深色界面 + OpenGL 双路波形对比 | [releases](https://github.com/carson631/AOMonitor/releases) |
 | v1.0.0 | 首个可运行版本（功能可用、浅色界面） | [releases](https://github.com/carson631/AOMonitor/releases) |
 
 解压后直接双击 `AoMonitor.exe`，无需安装 Qt（运行时 DLL 已随包）。数据库 `ao_data.db` 会自动生成在同目录。
@@ -35,6 +47,10 @@
 | **导出 CSV** | 全表导出，UTF-8 + BOM，Excel 打开中文不乱码 |
 | **清空数据** | 二次确认后 `DELETE FROM light_log` |
 | **深色主题** | 全部观感集中在 `theme.qss`（卡片/圆角/字号/按钮层级）+ Fusion 深色调色板，改配色只需动一个文件 |
+| **数据源切换** | 顶部「数据源」下拉 5 项，显示区只留对应卡片（单通道波形 / Modbus 卡 / MQTT 多线 / UDP 8 通道表），切源自动停掉上一条链路的轮询，避免两条链路抢同一个 socket |
+| **Modbus RTU 主站** | 链路三选一（串口 RTU / TCP·RTU / TCP·MBAP），从站地址、寄存器、周期、超时、重发次数可调；默认 **周期 200 ms、超时 100 ms**，端口随链路联动 RTU **9502** / MBAP **9503** |
+| **MQTT 订阅** | 手写 MQTT 3.1.1 客户端（QoS1 + 离线缓存 + 遗嘱），订阅 `ao/#` 后按 `device` 分线画多条曲线，自动跳过 `ao/gateway/*` 自身回声 |
+| **UDP 多通道** | 8 通道 23 字节 SEQ 二进制帧：Magic + 序号 + 时间戳 + 通道 + 值 + CRC16；滑动窗口查丢包/乱序/重复，SPSC 无锁队列分流、线程池并行加工，按报文 ts 对齐 |
 
 ---
 
@@ -42,7 +58,15 @@
 
 ![界面截图](docs/screenshot.png)
 
-> 布局：标题栏（标题 / 副标题 / 连接状态胶囊）→ 串口设备卡片 → 左右波形卡片（QtCharts / OpenGL）→ 数据卡片（实时读数 / 最近一次查询 / 操作按钮）。
+> 单通道模式（数据源 TCP / 串口）：标题栏（标题 / 副标题 / 连接状态胶囊）→ 数据源与链路卡片 → 左右波形卡片（QtCharts / OpenGL）→ 数据卡片（实时读数 / 最近一次查询 / 操作按钮）。
+
+![Modbus 主站轮询中](docs/modbus-live.png)
+
+> 数据源切到 **IoT 上报 · Modbus**：链路、主机端口、从站、寄存器、周期/超时/重发全在这张卡片里配；状态行实时给出 `正常帧 / 异常坏帧 / 重发 / 超时` 与最近值，一眼看出链路是否在跳。
+
+![UDP 8 通道并发采集](docs/udp-multichannel.png)
+
+> 数据源切到 **UDP 多通道**：上方一条 12 s 时间窗曲线（X 轴是报文时间戳，不是到达顺序），下方 8 行通道表给出最新值、丢包/乱序计数，配合 SPSC + 线程池做并发加工。
 
 ---
 
@@ -143,7 +167,11 @@ AO_SELFTEST=6 AO_STRESS_LEVEL=1 AO_SCREENSHOT=D:/tmp/shot.png ./AoMonitor.exe
 
 ---
 
-## 串口协议
+## 串口协议（旧版 ASCII 帧，现固件已改为 Modbus RTU）
+
+> ⚠️ 现在仓库里的 STM32 固件（9-2 工程）是 **Modbus RTU 从站**，不主动发任何字节，也不再说 ASCII 了 ——
+> 收发参数、寄存器表、主站轮询步骤见下面的 [数据采集（Modbus RTU）](#数据采集modbus-rtu)。
+> 这一节保留的是 v1.0~v1.2 的 ASCII 文本帧格式与切帧思路，`FrameParser` 仍在做 legacy 兼容（旧固件/旧录像回放还能用）。
 
 ASCII 文本帧，便于串口助手直接观察：
 
@@ -184,13 +212,13 @@ $DATA,512#
 
 ## TCP 数据源（配合 AOSimulator）
 
-串口之外再开一路 **TCP 客户端**输入，协议完全相同（`$DATA,<AO>#\r\n`），
-收到的字节喂给**同一个 `FrameParser`** —— 波形、大数字、入库、CSV 导出全部复用，
+串口之外再开一路 **TCP 客户端**输入，报文体与串口完全一致（现在都是 Modbus RTU 帧），
+收到的字节喂给**同一个 `ModbusRtuParser`** —— 波形、大数字、入库、CSV 导出全部复用，
 新增的只有一个连接管理类 `TcpClient`。
 
 ```
 [数据源: 串口│TCP] ──► QSerialPort ─┐
-                                    ├─► FrameParser::feed() ─► frameParsed ─► UI/DB
+                                    ├─► ModbusRtuParser::feed() ─► frameParsed ─► UI/DB
 [数据源: TCP]  ──► TcpClient ───────┘      （切帧逻辑零改动）
 ```
 
@@ -326,32 +354,75 @@ build\AoMonitor.exe
 | 切帧 | 长度推断为主（凑够就验 CRC）+ 3.5 字符静默兜底 |
 | 失步恢复 | 坏 CRC 只跳过起点不删缓冲，避免吞掉后面的真帧 |
 | 主站轮询 | 从站地址 / 寄存器地址 / 周期可配，串口与 TCP 共用一条发送路径 |
-| 超时重发 | 默认 400ms 超时 + 3 次重发（可配）；收到响应即取消在途重发；耗尽记一次失败 |
-| Modbus TCP | 链路下拉选 `TCP/MBAP`：7B MBAP 头 + 长度字段分帧，帧体解析完全复用 RTU；事务 ID 校验丢弃迟到响应 |
+| 超时重发 | 默认 100ms 超时 + 3 次重发（可配）；收到响应即取消在途重发；耗尽记一次失败 |
+| Modbus TCP | 链路下拉选 `TCP·MBAP`：7B MBAP 头 + 长度字段分帧，帧体解析完全复用 RTU；事务 ID 校验丢弃迟到响应 |
 | 静默时间 | RTU 串口按波特率算（9600→4ms），RTU over TCP 用固定 10ms；MBAP 走长度字段 |
 
-界面新增「数据采集 · Modbus 主站」卡片，状态行实时显示
-`轮询中/已停止 · 链路(RTU/MBAP) · 正常帧 N · 异常/坏帧 N · 重发 N 超时 M · 最近值`。
+界面新增「数据采集 · Modbus 主站」卡片。卡片里的「链路」下拉三选一：
+`串口 RTU`（走设备卡的串口）/ `TCP·RTU`（RTU 帧套 TCP）/ `TCP·MBAP`（标准 Modbus TCP）。
+选后两者时卡片第二行出现 **主机 / 端口 /【连接】**，端口**跟着链路联动**：
+`TCP·RTU` → **9502**、`TCP·MBAP` → **9503**（与 AOSimulator 两个从站默认对齐，手填过端口则不覆盖）。
+点【开始轮询】会自动先连再从站轮询，不必再回顶部设备卡找链路。
+默认轮询周期 **200ms**（与固件 AO 刷新同周期）、超时 **100ms**（9600 下一帧往返约 25ms，留 4 倍余量）、重发 3 次。
+状态行实时显示 `轮询中/已停止 · 链路 · 正常帧 N · 异常/坏帧 N · 重发 N 超时 M · 最近值`。
 
 完整接入步骤、报文示例、STM32 从站固件骨架、排错表见 **[ModbusRTU接入步骤.md](ModbusRTU接入步骤.md)**。
 
+![Modbus 主站轮询中](docs/modbus-live.png)
+
 ```bash
-# 从站（AOSimulator）— RTU over TCP
-./build/AOSimulator.exe --modbus 9502 --slave-id 1
+# 从站（AOSimulator）— RTU over TCP，缺省端口 9502
+./build/AOSimulator.exe --modbus --slave-id 1
 
-# 从站 — Modbus TCP（MBAP）
-./build/AOSimulator.exe --modbus 9502 --slave-id 1 --mbap
+# 从站 — Modbus TCP（MBAP），缺省端口 9503
+./build/AOSimulator.exe --modbus --slave-id 1 --mbap
 
-# 主站无头联调：RTU over TCP
-AO_AUTO_TCP=127.0.0.1:9502 AO_MODBUS_POLL=1 ./build/AoMonitor.exe
+# 主站无头联调：RTU over TCP（链路在 Modbus 卡片选 TCP·RTU，端口默认 9502）
+AO_MODBUS_HOST=127.0.0.1 AO_MODBUS_PORT=9502 AO_MODBUS_POLL=1 ./build/AoMonitor.exe
 
-# 主站无头联调：Modbus TCP
-AO_AUTO_TCP=127.0.0.1:9502 AO_MODBUS_TCP=1 AO_MODBUS_POLL=1 ./build/AoMonitor.exe
+# 主站无头联调：Modbus TCP（卡片链路自动切到 TCP·MBAP，端口自动变 9503 并自动连接）
+AO_MODBUS_TCP=1 AO_MODBUS_HOST=127.0.0.1 AO_MODBUS_POLL=1 ./build/AoMonitor.exe
 ```
 
 `tests/test_modbusrtu.cpp` 33 个用例：CRC 标准向量、组帧、03/04/06 解析、异常帧、
 半包重组、多帧粘连、前导噪声、坏 CRC、静默失步恢复；MBAP 互转/半包/多 ADU/重同步、
 MBAP 响应喂 RTU 解析器；超时首帧/收到响应取消/重发耗尽/abort。
+
+---
+
+## UDP 多通道光敏采集（8 通道并发）
+
+推送式采集，与串口/TCP 的请求-应答链路**完全独立**——各自的启停、入库表、曲线和统计。
+
+**并发管线**（对应设计图）：RX 线程解包/序号/时标/分流 → 每通道 SPSC 无锁环形缓冲 → N worker 线程池并行加工 → 主线程按 ts 时基对齐 + 入库 + 曲线。
+
+| 环节 | 实现 |
+|---|---|
+| 接收 | `SeqReceiver`（RX 线程）：SEQ 23B 定长帧，magic 重同步 + CRC16 坏帧隔离 |
+| 可靠性 | `SequenceChecker` 滑窗查丢包/乱序/重复；最新值优先（乱序旧值不覆盖） |
+| 分流 | 按 ch push 到 8 个 `SPSCQueue`（原子 head/tail，满则丢不阻塞） |
+| 加工 | 8 worker 各自私有 `MultiChannelProcessor`：范围 0~4095 + 死区 + 滑动均值/峰谷/差分/lux |
+| 时基对齐 | `TimeAligner` 按 ts 把同刻多通道聚成快照，与到达顺序解耦 |
+| 显示 | 8 条曲线（X 轴=报文 ts，12s 滚动窗）+ 8 行统计表，1s 刷表 |
+
+![UDP 8 通道并发采集](docs/udp-multichannel.png)
+| 保存 | SQLite `multich_log(ts,ch,value,mean,peak,minv,diff,lux)`，可导出 CSV |
+
+界面「多通道光敏采集 · UDP」卡片：设端口（默认 9001）、死区、窗口、lux 满程，点【启动采集】即监听 `0.0.0.0:端口`。
+
+报文为 **SEQ 二进制定长帧 23B**：`magic(A5 5A) + seq(u64) + ts(u64,ms) + ch(u8) + val(u16) + crc16(u16)`，小端序。同一拍所有通道共享 ts，seq 全局递增。
+
+命令行端到端联调：
+
+```bash
+# 终端 1：AOSimulator 8 通道 UDP 推流（正弦波形，100ms 一拍）
+./AOSimulator.exe --udp 127.0.0.1:9001 --udp-channels 8 --udp-interval 100
+
+# 终端 2：AOMonitor 启动后在多通道卡片点【启动采集】，端口填 9001；
+# 或设 AO_UDP_PORT=9001 自动绑定
+```
+
+`tests/test_seqpipeline.cpp` 16 个用例：编解码/坏CRC/坏magic/定长切帧/失步重同步/坏帧隔离/序号四类判定/时基对齐/SPSC 满与空。另 `tests/test_multichannel.cpp` 13 用例覆盖旧文本接收器与 processor（保留兼容）。详见 `UDP多通道采集测试手顺.md`。
 
 ---
 
@@ -454,16 +525,22 @@ sudo usermod -aG dialout $USER
 
 ```
 AOMonitor/
-├── CMakeLists.txt          # Qt6 + SerialPort + Charts + Sql + OpenGL + OpenGLWidgets，AUTORCC 打包主题
+├── CMakeLists.txt          # Qt6 + SerialPort + Charts + Sql + Network + OpenGL，AUTORCC 打包主题
 ├── main.cpp                # QApplication + applyTheme()（Fusion + 深色 QPalette + theme.qss）
-├── mainwindow.h/.cpp       # 全部业务逻辑：串口、切帧、图表深色化、OpenGL 双路、数据库、导出
-├── mainwindow.ui           # 卡片式布局；chartArea 提升为 QChartView，glArea 提升为 WaveformGLWidget
+├── mainwindow.h/.cpp       # 业务主体：五种数据源、卡片联动、图表深色化、数据库、导出
+├── mainwindow.ui           # 卡片式布局（QScrollArea 包住 mainLayout，防控件互相覆盖）
 ├── theme.qss / theme.qrc   # 界面主题（卡片、圆角、字号、按钮主次、状态胶囊），编译进 :/theme.qss
-├── waveformglwidget.h/.cpp # QOpenGLWidget 波形：VAO + 环形 VBO + GLSL 330 + 网格 + 60Hz 重绘 + 帧率统计
-├── tcpclient.h/.cpp        # TCP 数据源：连接管理 + 吐字节，不碰 UI，可与 QTcpServer 环回单测
-├── tests/
-│   ├── test_ao_monitor.cpp # FrameParser 28 用例（含 QSignalSpy 同步/异步两条路径）
-│   └── test_tcpclient.cpp  # TcpClient 7 用例（真实 TCP 环回，不 mock）
+├── waveformglwidget.h/.cpp # QOpenGLWidget 波形：VAO + 环形 VBO + GLSL 330 + 网格 + 60Hz 重绘
+├── frameparser.h/.cpp      # 旧版 ASCII 帧解析（legacy 兼容，28 用例）
+├── modbusrtu.h/.cpp        # Modbus RTU/MBAP 编解码 + 长度推断切帧 + 主站重试控制器
+├── mqttclient.h/.cpp       # 手写 MQTT 3.1.1：QoS1、离线缓存、遗嘱、自动重连
+├── seqproto.h/.cpp         # UDP 二进制 SEQ 帧（23B：magic/seq/ts/ch/val/CRC16）
+├── seqreceiver.h/.cpp      # RX 线程：bind、切帧、magic 重同步、CRC 校验
+├── sequencechecker.h/.cpp  # 滑动窗口：丢包/乱序/重复统计 + 最新值优先
+├── spscqueue.h             # SPSC 无锁环形缓冲（原子 head/tail + 缓存行对齐）
+├── udppipeline.h/.cpp      # RX 线程 → 8 SPSC → 线程池加工 → 主线程时基对齐
+├── tcpclient.h/.cpp        # TCP 数据源：连接管理 + 吐字节，不碰 UI，可环回单测
+├── tests/                  # 6 个测试目标：帧解析/TCP/MQTT/Modbus/UDP 管线
 ├── AoMonitor_zh_CN.ts      # 中文翻译源
 ├── dist/                   # windeployqt 打包产物（免安装即用）
 └── README.md
@@ -483,7 +560,11 @@ AOMonitor/
 
 - [x] 深色主题 / 卡片式布局
 - [x] OpenGL + GLSL 波形渲染与帧率对比
-- [x] TCP 数据源（与串口共用 FrameParser，配 AOSimulator 做无硬件回归）
+- [x] TCP 数据源（与串口共用同一个解析器，配 AOSimulator 做无硬件回归）
+- [x] Modbus RTU 主站（串口 / TCP·RTU / TCP·MBAP，超时重发）
+- [x] MQTT 3.1.1 客户端（QoS1 + 离线缓存 + 遗嘱，兼做订阅数据源）
+- [x] UDP 8 通道并发采集（SEQ 二进制帧 + SPSC 无锁队列 + 线程池 + 时基对齐）
+- [x] 五种数据源切换与显示区联动
 - [ ] 波形支持暂停 / 缩放 / 多曲线
 - [ ] 按时间段查询历史数据并回放
 - [ ] 采集参数可配置（上报周期、量程标定）

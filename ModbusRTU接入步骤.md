@@ -328,13 +328,14 @@ if (frame.func == 0x03 || frame.func == 0x04) {
 
 ```cpp
 QCommandLineOption modbusOpt(QStringList() << "modbus",
-    "Modbus RTU 从站监听端口（默认 9502）", "port");
+    "Modbus 从站监听端口（缺省：RTU over TCP 9502 / 加 --mbap 9503）", "port");
 QCommandLineOption slaveIdOpt(QStringList() << "slave-id",
     "从站地址 1~247（默认 1）", "id", "1");
 
 if (parser.isSet(modbusOpt)) {
     ModbusSlaveServer::Config cfg;
-    cfg.port = ...;                       // 取最后一个 ':' 之后，空则 9502
+    cfg.port = port > 0 ? port : (mbap ? 9503 : 9502);   // 取最后一个 ':' 之后；空则按链路取缺省
+    cfg.mbap = mbap;
     cfg.slaveId = qBound(1, ..., 247);
     ModbusSlaveServer server(cfg);
     QObject::connect(&server, &ModbusSlaveServer::log, /* 打到 stdout */);
@@ -447,33 +448,37 @@ CMD：
 
 ```bat
 cd /d D:\project\QT\AOSimulator
-build\AOSimulator.exe --modbus 9502 --slave-id 1
+build\AOSimulator.exe --modbus --slave-id 1 --mbap
 ```
 
 Git Bash：
 
 ```bash
 cd /d/project/QT/AOSimulator
-./build/AOSimulator.exe --modbus 9502 --slave-id 1
+./build/AOSimulator.exe --modbus --slave-id 1 --mbap
 ```
 
-预期输出：
+预期输出（MBAP 从站缺省 9503；不带 `--mbap` 的 RTU over TCP 缺省 9502）：
 
 ```
-[modbus] 从站已启动 0.0.0.0:9502 · slave=1 · 寄存器 0 = AO
+[modbus] 从站已启动 0.0.0.0:9503 · slave=1 · 寄存器 0 = AO
 ```
 
 ### 第二步：起主站
 
-打开 `AoMonitor.exe`：
+打开 `AoMonitor.exe`，**整个链路都在 Modbus 卡片里配**（顶部设备卡不用管）：
 
-1. 数据源选 **TCP**
-2. 地址填 `127.0.0.1`，端口 `9502`
-3. 点「连接 TCP」
-4. Modbus 卡片：从站 `1`、寄存器 `0`、周期 `1000 ms`
-5. 点「开始轮询」
+1. 数据源选 **Modbus**
+2. Modbus 卡片「链路」下拉选 **`TCP·MBAP`**（标准 Modbus TCP）或 **`TCP·RTU`**（RTU 帧套 TCP）
+3. 卡片第二行出现端点：主机 `127.0.0.1`、端口**跟着链路自动切**（`TCP·MBAP`→`9503`，`TCP·RTU`→`9502`）
+4. 点【连接】（按钮变【断开】即已连上）
+5. 从站 `1`、寄存器 `0`、周期 `200 ms`（默认）、超时 `100 ms`（默认），点【开始轮询】
 
-预期：AO 数字每秒跳一次，两个波形同步滚动；卡片状态行显示 `轮询中 · TCP 127.0.0.1:9502 · 正常帧 N`。
+> 忘了先点【连接】也没关系：点【开始轮询】会先自动连，连上后自动开轮。
+> 串口从站则链路选 `串口 RTU`，回到顶部设备卡选串口/波特率并【打开串口】。
+
+预期：AO 数字每秒跳一次，两个波形同步滚动；卡片状态行显示
+`轮询中 · TCP 127.0.0.1:9503 TCP/MBAP · 正常帧 N · 异常/坏帧 0 · 重发 0 超时 0`。
 
 ### 第三步：无头自动联调（CI/无人值守）
 
@@ -483,7 +488,7 @@ Git Bash：
 cd /d/project/QT/AOMonitor/build
 export QT_QPA_PLATFORM=offscreen
 export QT_PLUGIN_PATH="/d/Qt/6.8.3/mingw_64/plugins"
-AO_AUTO_TCP=127.0.0.1:9502 AO_MODBUS_POLL=1 AO_MODBUS_DEBUG=1 timeout 7 ./AoMonitor.exe
+AO_MODBUS_TCP=1 AO_MODBUS_HOST=127.0.0.1 AO_MODBUS_PORT=9503 AO_MODBUS_POLL=1 AO_MODBUS_DEBUG=1 timeout 7 ./AoMonitor.exe
 ```
 
 CMD（没有 timeout，用 start /wait 或手动 Ctrl+C）：
@@ -492,7 +497,9 @@ CMD（没有 timeout，用 start /wait 或手动 Ctrl+C）：
 cd /d D:\project\QT\AOMonitor\build
 set QT_QPA_PLATFORM=offscreen
 set QT_PLUGIN_PATH=D:\Qt\6.8.3\mingw_64\plugins
-set AO_AUTO_TCP=127.0.0.1:9502
+set AO_MODBUS_TCP=1
+set AO_MODBUS_HOST=127.0.0.1
+set AO_MODBUS_PORT=9503
 set AO_MODBUS_POLL=1
 set AO_MODBUS_DEBUG=1
 AoMonitor.exe
@@ -527,7 +534,7 @@ def crc16(d):
             c = (c >> 1) ^ 0xA001 if c & 1 else c >> 1
     return c & 0xFFFF
 p = struct.pack('>BBHH', 1, 3, 0, 1)
-s = socket.create_connection(('127.0.0.1', 9502), timeout=3)
+s = socket.create_connection(('127.0.0.1', 9503), timeout=3)
 s.sendall(p + struct.pack('<H', crc16(p)))
 r = s.recv(64)
 print(r.hex(' '), 'crc_ok=', crc16(r[:-2]) == (r[-2] | r[-1] << 8))
@@ -551,6 +558,9 @@ EOF
 | 异常响应 `0x85 0x01` | 功能码不支持 | 从站只实现了 03/04/06/10 |
 | 曲线有假 0 点 | 异常帧被当成数据 | 解析器已拦（`exception` 不发 `frameParsed`） |
 | 测试 `0xc0000139` | PATH 上别的软件 Qt 抢 DLL | 确认 `windeployqt` POST_BUILD 生效 |
+| 串口下拉只有「蓝牙链接上的标准串行 COM5/COM6」 | USB-TTL（CH340）没被系统识别 | 换 USB 口/换线；`Get-PnpDevice -Class Ports` 看 CH340 是否 `Present` |
+| 打开串口后一直没数据 | **从站是被动应答，自己不发任何字节** | 切数据源到 Modbus → 点【开始轮询】，先有请求才有响应 |
+| 读了半天值都是 0 且无坏帧 | 板上跑的还是旧的 `$DATA` 版固件 | 读 Reg 3，回 `0xA92B` 才是 Modbus 版；否则重新编译下载 |
 
 ---
 
@@ -576,7 +586,7 @@ EOF
 4. **校验**：软件 CRC16 0xA001，坏 CRC 静默丢弃（`errors++`）
 5. **判址**：`frame[0] != SLAVE_ID` 直接 return，不回异常（规范：不是问我）
 6. **功能码**：03/04 读、06 写单（回显）、其他回异常 01、地址越界回异常 02
-7. **寄存器**：`Reg0=AO`、`Reg1=DO`、`Reg2~3` 预留；主循环 200ms 采一次 AO 写进去
+7. **寄存器**：`Reg0=AO`、`Reg1=DO`、`Reg2=已应答帧数`、`Reg3=固件标识 0xA92B`；主循环 200ms 采一次 AO 写进去
 
 ### 11.3 为什么 CRC 不能直接用片上 CRC 单元
 
@@ -588,6 +598,26 @@ F103 的硬件 CRC 是 CRC-32（多项式 0x04C11DB7），Modbus 要的是 CRC-1
 - 编译：`python tools\keil_verify_project_build.py`（armclang+armasm+armlink 全量，查未定义符号）
 - 协议：把真实 `Modbus.c` 用桩件在 PC 上编译，喂帧比对响应（CRC/正常读/坏CRC/错地址/异常 01/02）
 - 上板：`AOMonitor` 主站卡片 从站=1、寄存器=0、链路=RTU、串口 PA9/PA10，能读到随光照变化的 0~4095
+
+### 11.5 上板"连不上"的三步定位（从现象直接缩小到一层）
+
+换成从站模式后，最常见的误判是"以前打开串口就有数据，现在什么都没有，所以连不上"——
+**RTU 从站上电后自己一个字节都不发**，必须主站先请求。按下面三步走，每步都能独立判定：
+
+1. **口在不在**：设备卡串口下拉里，`COM5/COM6 蓝牙链接上的标准串行` 说明系统只认到蓝牙，
+   CH340 没枚举上（`Get-PnpDevice -Class Ports` 里 `USB-SERIAL CH340` 为 `Unknown`/`Present=False`）。
+   这时上位机怎么点都连不上，属于硬件层：换 USB 口、换线、别用只供电的线。
+2. **固件是哪版**：主站读 **Reg 3**。回 `0xA92B` = 板上跑的是本版 Modbus 固件；
+   回 0 或没响应 = 烧的还是旧的 `$DATA` 主动上报版（本工程 `CreateHexFile=1`，
+   Rebuild 后 hex 在 `Objects\Project.hex`，别拿别处的旧 hex 烧）。
+3. **帧对不对**：串口助手（9600-8-N-1）手发 `01 03 00 00 00 01 84 0A`，
+   正常应答 `01 03 02 <AO高> <AO低> <CRC低> <CRC高>`（AO=0x073C 时是 `01 03 02 07 3C BA 65`）。
+   - 有应答 → 固件和接线都没问题，问题在上位机侧（数据源没切到 Modbus / 从站地址不是 1 / 没点轮询）。
+   - 无应答，OLED 上 AO/DO 还在跳 → 收方向断（TX/RX 接反、共地没接）。
+   - 无应答且 OLED 不跳 → 程序没跑起来（供电/下载失败），别在协议层找了。
+
+顺带两处易踩的操作细节：`AOMonitor` 的【开始轮询】在串口链路未打开时会**自动去打开**当前下拉端口
+（省掉"先打开串口"这一步）；而**切换数据源会自动停轮询**，从串口源切到 Modbus 源之后必须再点一次【开始轮询】。
 
 面试常问的点都在这段里：**为什么 RTU 用静默分帧而不是帧头**、**CRC 为什么低字节先发**、**地址不匹配为什么不回异常**（异常是"我知道你在问我，但我做不了"，地址不对是"不是在问我"）。
 
@@ -673,11 +703,11 @@ RTU 靠 3.5 字符静默分帧，TCP 是字节流没有这个时间概念。`Mod
 ### 13.4 AOSimulator 从站
 
 ```bash
-# Modbus TCP（MBAP）从站
-AOSimulator.exe --modbus 9502 --slave-id 1 --mbap
+# Modbus TCP（MBAP）从站，缺省 9503
+AOSimulator.exe --modbus --slave-id 1 --mbap
 
-# 默认 RTU over TCP（不加 --mbap）
-AOSimulator.exe --modbus 9502 --slave-id 1
+# 默认 RTU over TCP（不加 --mbap），缺省 9502
+AOSimulator.exe --modbus --slave-id 1
 ```
 从站 `reply()` 统一出口：RTU 模式直接写 RTU 帧；MBAP 模式把 RTU 响应转成带同一事务 ID 的 ADU。
 
@@ -696,7 +726,7 @@ TCP 推流的坏帧注入也改成 Modbus 语义：半包（前3+后4）、粘�
 
 ```python
 import socket, struct
-s = socket.create_connection(('127.0.0.1', 9502), timeout=3)
+s = socket.create_connection(('127.0.0.1', 9503), timeout=3)
 def rx(n):
     b = b''
     while len(b) < n:

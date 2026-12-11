@@ -176,7 +176,7 @@ private slots:
 private:
     QTimer *m_timer = nullptr;
     QByteArray m_wireFrame;                    // 已封装好的线上帧（RTU 或 MBAP）
-    int m_timeoutMs = 400;                     // 工业常用 200~500ms
+    int m_timeoutMs = 100;                     // 9600 下一帧往返约 25ms，100ms 留 4 倍余量
     int m_maxRetries = 3;
     int m_retries = 0;
     bool m_active = false;

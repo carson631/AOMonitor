@@ -20,7 +20,19 @@
    <string>STM32 光照采集上位机</string>
   </property>
   <widget class="QWidget" name="centralwidget">
-   <layout class="QVBoxLayout" name="mainLayout">
+   <layout class="QVBoxLayout" name="outerLayout">
+    <property name="leftMargin"><number>0</number></property>
+    <property name="topMargin"><number>0</number></property>
+    <property name="rightMargin"><number>0</number></property>
+    <property name="bottomMargin"><number>0</number></property>
+    <item>
+     <widget class="QScrollArea" name="centralScroll">
+      <property name="frameShape"><enum>QFrame::NoFrame</enum></property>
+      <property name="frameShadow"><enum>QFrame::Plain</enum></property>
+      <property name="widgetResizable"><bool>true</bool></property>
+      <property name="horizontalScrollBarPolicy"><enum>Qt::ScrollBarAlwaysOff</enum></property>
+      <widget class="QWidget" name="scrollContents">
+       <layout class="QVBoxLayout" name="mainLayout">
     <property name="leftMargin">
      <number>20</number>
     </property>
@@ -153,6 +165,21 @@
         <item>
          <property name="text">
           <string>TCP</string>
+         </property>
+        </item>
+        <item>
+         <property name="text">
+          <string>IoT上报·MQTT</string>
+         </property>
+        </item>
+        <item>
+         <property name="text">
+          <string>Modbus</string>
+         </property>
+        </item>
+        <item>
+         <property name="text">
+          <string>UDP多通道</string>
          </property>
         </item>
        </widget>
@@ -751,6 +778,10 @@
         </widget>
        </item>
       </layout>
+     </widget>
+    </item>
+       </layout>
+      </widget>
      </widget>
     </item>
    </layout>

@@ -251,6 +251,13 @@ QPushButton#mqttButton:hover {
     background: #14856a;
 }
 
+/* 已连接：按钮语义变成"断开 Broker"，换成暗红提示危险方向 */
+QPushButton#mqttButton[connected="true"] {
+    background: #3a1f2a;
+    border-color: #7f3b4c;
+    color: #ffb0bf;
+}
+
 QLabel#mqttStatus {
     color: #8fa3c7;
     font-size: 12px;

@@ -2,12 +2,17 @@
 #define MAINWINDOW_H
 
 #include <QElapsedTimer>
+#include <QMap>
 #include <QMainWindow>
 #include <QSerialPort>
+#include <QtCharts/QChart>
 #include <QtCharts/QLineSeries>
 #include <QtCharts/QValueAxis>
 
 #include "modbusrtu.h"
+#include "multichannel.h"
+#include "udpreceiver.h"
+#include "udppipeline.h"
 
 QT_BEGIN_NAMESPACE
 namespace Ui {
@@ -23,9 +28,12 @@ class MqttClient;
 class QGroupBox;
 class QLineEdit;
 class QSpinBox;
+class QDoubleSpinBox;
 class QComboBox;
 class QPushButton;
 class QLabel;
+class QTableWidget;
+class QLineEdit;
 
 class MainWindow : public QMainWindow
 {
@@ -47,38 +55,69 @@ private slots:
     void on_clearButton_clicked();      // 清空数据库
     void on_stressButton_clicked();     // 压测开关：合成数据灌给两边，放大性能差异
     void on_tcpButton_clicked();        // 连接/断开 TCP 数据源（二次点击为断开）
+    void onModbusModeChanged(int index); // Modbus 链路切换：串口 RTU / TCP·RTU / TCP·MBAP
+    void onModbusConnClicked();          // Modbus 卡片内的 TCP 连接/断开
+    void startModbusPoll();              // 真正启动轮询（连接就绪后才调）
+    void onMqttMessage(const QString &topic, const QByteArray &payload); // MQTT 订阅收到 AO 数据
     void on_mqttButton_clicked();       // 连接/断开 MQTT Broker（二次点击为断开）
     void on_modbusButton_clicked();     // 启动/停止 Modbus 主站轮询
     void onReadyRead();                 // 收到字节 → 喂给 ModbusRtuParser 切帧
     void onFrameParsed(qint64 value);   // 解析出一帧 → 显示/入库/喂波形
     void onModbusDecoded(const ModbusFrame &frame);  // 完整帧信息（功能码/异常）
+    void on_udpButton_clicked();        // 启动/停止 UDP 多通道采集（并发管线）
+    void onPipelineResult(const UdpChannelResult &r); // worker 加工结果 → 时基对齐/入库/显示
+    void onPipelineError(const QString &why);         // 管线坏帧/异常
+    void onPipelineStarted(quint16 port);
+    void onPipelineStopped();
+    void onUdpChannelData(int ch, qint64 value);      // 保留：旧接收路径（回退/对照）
+    void onUdpBadData(const QString &why);           // 保留：旧 UDP 坏报文（兼容）
+    void on_exportMultiButton_clicked(); // 导出多通道数据为 CSV
 
 private:
-    void refreshPorts();                // 枚举可用串口，填充 chuankouBox
+    void refreshPorts(const QString &preferPort = QString());   // 枚举可用串口，填充 chuankouBox
     void initDatabase();                // 打开 SQLite + 建表（仅启动时一次）
     void insertRecord(qint64 value);    // 写一条记录
 
     void addSample(qint64 value);       // 同一份数据同时喂给 QtCharts 与 OpenGL 波形
     void updatePerfLabel();             // 刷新两侧卡片的帧率/耗时文字
     void setConnectionUi(bool connected, const QString &detail);   // 状态胶囊 + 打开按钮联动
-    void setSourceUi(int index);        // 数据源切换：串口组 / TCP 组互斥启停
+    void setSourceUi(int index);        // 数据源切换：5 项联动（控件组 + 显示区卡片）
+    void initSourceExtras();            // 设备卡补充控件：Modbus 链路选择 + 非链路源提示标签
+    void applySourceDisplay(int index); // 显示区按数据源只显示对应采集卡片/波形
+    void resetMqttSeries();             // 清空 MQTT 设备曲线并恢复单通道 X 轴
     void initMqttCard();                // 创建 IoT 上报卡片（MQTT 网关，代码构建不进 .ui）
     void updateMqttLabel();             // 刷新 MQTT 状态行：在线/离线/缓存水位/补发计数
     void initModbusCard();              // 创建 Modbus 主站卡片（代码构建，不进 .ui）
     void sendModbusPoll();              // 组一帧 03 请求并按当前数据源发出
     void writeModbusWire(const QByteArray &wire);   // 把线上帧写到当前数据源（RTU 或 MBAP）
     void updateModbusLabel();           // 刷新 Modbus 状态行：轮询/帧数/异常数
+    void updateModbusLinkUi();          // Modbus 卡片内 TCP 端点控件显隐 + 按钮文案
+    void initMultiChannelCard();        // 创建 UDP 多通道采集卡片（端口/死区/曲线/统计表）
+    void insertMultiRecord(int ch, qint64 value, const MultiChannelProcessor::ChannelStats &st); // 多通道入库
+    void refreshMultiTable();           // 刷新 8 通道统计表
+    void updateMultiLabel();            // 刷新 UDP 采集状态行
 
     Ui::MainWindow *ui;
+    // 数据源切换辅助（设备卡内，代码构建）
+    QLabel    *m_sourceHint = nullptr;  // MQTT/UDP 源的提示：连接操作在下方卡片
+    int        m_sourceIndex = 0;       // 当前数据源下拉索引
+    bool       m_mqttSubscribed = false;// MQTT 源是否已订阅 ao/#
+
     QSerialPort *m_serial = nullptr;    // 以 this 为父对象，窗口析构自动回收
     TcpClient   *m_tcp    = nullptr;    // TCP 数据源：与串口同级，喂同一个 FrameParser
     ModbusRtuParser *m_parser = nullptr; // Modbus RTU 切帧（CRC+长度推断），可脱离界面单测
     ModbusTcpFramer *m_tcpFramer = nullptr;  // Modbus TCP：MBAP 分帧 + 与 RTU 互转
     ModbusRetryController *m_retry = nullptr; // 主站超时重发状态机
     qint64 m_lastValue = -1;            // 最近一次成功解析的光照值
-    QLineSeries *m_series = nullptr;
+    QChart      *m_chart  = nullptr;    // 单通道波形图表（MQTT 多设备曲线也挂它上面）
+    QLineSeries *m_series = nullptr;    // 单通道曲线（串口/TCP/Modbus）
     QValueAxis  *m_axisX  = nullptr;
+    QValueAxis  *m_axisY  = nullptr;
     qint64 m_pointCount = 0;
+
+    // ---- MQTT 数据源：每台设备一条曲线（多设备上报必须分线，混一条没有物理意义） ----
+    QMap<QString, QLineSeries *> m_mqttSeries;   // 设备名 → 曲线（QMap 有序，图例顺序稳定）
+    double m_mqttBaseTs = -1.0;                  // 首帧绝对时间(ms)，作相对 X 轴零点
     bool m_pendingLog = false;          // 点了"查询一次"后置位：下一帧解析成功即入库
 
     WaveformGLWidget *m_glWidget = nullptr;
@@ -116,7 +155,13 @@ private:
     QSpinBox    *m_modbusPeriod = nullptr;   // 轮询周期 ms
     QSpinBox    *m_modbusTimeout = nullptr;  // 响应超时 ms
     QSpinBox    *m_modbusRetries = nullptr;  // 最大重发次数
-    QComboBox   *m_modbusMode    = nullptr;  // 链路：RTU over TCP / Modbus TCP(MBAP)
+    QComboBox   *m_modbusMode    = nullptr;  // 链路：0=串口RTU 1=TCP·RTU 2=TCP·MBAP
+    QLineEdit   *m_modbusHost    = nullptr;  // TCP 链路目标地址（仅 TCP 模式显示）
+    QSpinBox    *m_modbusPort    = nullptr;  // TCP 链路目标端口（TCP·RTU=9502 / TCP·MBAP=9503，随链路联动）
+    QPushButton *m_modbusConn    = nullptr;  // 卡片内 TCP 连接/断开
+    QLabel      *m_modbusHostLabel = nullptr;
+    QLabel      *m_modbusPortLabel = nullptr;
+    bool         m_mbPollAfterConnect = false; // 点了轮询但链路未连：连上后自动开轮
     QPushButton *m_modbusButton = nullptr;
     QLabel      *m_modbusStatus = nullptr;
     QTimer      *m_pollTimer    = nullptr;
@@ -127,5 +172,24 @@ private:
     quint16      m_mbapTxId     = 0;         // Modbus TCP 事务 ID（每轮轮询递增）
     quint16      m_mbapExpectTx = 0;         // 当前在途请求的事务 ID（重发不变，仅校验响应）
     bool         m_mbapMode     = false;     // TCP 链路上是否走 MBAP（否则 RTU over TCP）
+
+    // ---- UDP 多通道光敏采集（并发管线：RX 线程 + SPSC + 线程池）----
+    UdpPipeline *m_pipe    = nullptr;   // 并发管线总控
+    UdpReceiver *m_udp     = nullptr;   // 旧单线程接收器（保留兼容，GUI 不再用）
+    MultiChannelProcessor *m_mc = nullptr; // 旧 8 通道加工（保留兼容）
+    QGroupBox   *m_mcCard        = nullptr;
+    QSpinBox    *m_mcPort        = nullptr;  // 监听端口
+    QSpinBox    *m_mcDeadzone    = nullptr;  // 死区阈值
+    QSpinBox    *m_mcWindow      = nullptr;  // 滑动窗口点数
+    QDoubleSpinBox *m_mcLuxScale = nullptr;  // lux 满量程
+    QPushButton *m_udpButton     = nullptr;
+    QLabel      *m_mcStatus      = nullptr;
+    QTableWidget *m_mcTable      = nullptr;  // 8 通道统计表
+    QVector<QLineSeries *> m_mcSeries;       // 8 条通道曲线（QtCharts）
+    qint64       m_mcPointCount = 0;         // 兼容旧路径的 X 计数（新路径用 ts）
+    QTimer      *m_mcRefreshTimer = nullptr; // 统计表 1s 刷新，避免每帧刷 UI
+    // 并发管线每通道最新加工结果（worker → 主线程，表格读此缓存）
+    UdpChannelResult m_latestResult[8];
+    bool             m_hasResult[8] = {false};
 };
 #endif // MAINWINDOW_H

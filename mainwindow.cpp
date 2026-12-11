@@ -3,6 +3,8 @@
 #include "waveformglwidget.h"
 #include "tcpclient.h"
 #include "mqttclient.h"
+#include "multichannel.h"
+#include "udpreceiver.h"
 
 #include <QSerialPortInfo>
 #include <QSqlDatabase>
@@ -24,9 +26,23 @@
 #include <QGroupBox>
 #include <QLineEdit>
 #include <QSpinBox>
+#include <QDoubleSpinBox>
 #include <QComboBox>
+
+// Modbus 卡片里的链路下拉：0=串口 RTU  1=TCP·RTU  2=TCP·MBAP
+static inline bool mbLinkIsTcp(const QComboBox *c)
+{
+    return c && c->currentIndex() >= 1;
+}
+
 #include <QPushButton>
 #include <QLabel>
+#include <QTableWidget>
+#include <QTableWidgetItem>
+#include <QHeaderView>
+#include <QAbstractItemView>
+#include <QChartView>
+#include <QChart>
 #include <QBoxLayout>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -41,6 +57,9 @@ MainWindow::MainWindow(QWidget *parent)
     , m_parser(new ModbusRtuParser(this)) // Modbus RTU 切帧：CRC+长度推断，与 UI 解耦可单测
     , m_tcpFramer(new ModbusTcpFramer(this))
     , m_retry(new ModbusRetryController(this))
+    , m_pipe(new UdpPipeline(this))     // UDP 并发管线：RX 线程 + SPSC + 线程池
+    , m_udp(new UdpReceiver(this))      // 旧单线程接收器（保留兼容）
+    , m_mc(new MultiChannelProcessor(this)) // 旧 8 通道加工（保留兼容）
 {
     ui->setupUi(this);
 
@@ -54,6 +73,12 @@ MainWindow::MainWindow(QWidget *parent)
         updateModbusLabel();
         ui->statusbar->showMessage(QStringLiteral("Modbus 坏帧：%1").arg(why), 2500);
     });
+
+    // UDP 并发管线：worker 加工结果 → 主线程时基对齐/入库/显示
+    connect(m_pipe, &UdpPipeline::channelResult, this, &MainWindow::onPipelineResult);
+    connect(m_pipe, &UdpPipeline::pipelineError, this, &MainWindow::onPipelineError);
+    connect(m_pipe, &UdpPipeline::started, this, &MainWindow::onPipelineStarted);
+    connect(m_pipe, &UdpPipeline::stopped, this, &MainWindow::onPipelineStopped);
 
     // 波特率下拉框：常用值，默认 9600（与 STM32 端 Serial.c 一致）
     const QList<qint32> bauds = {
@@ -74,13 +99,13 @@ MainWindow::MainWindow(QWidget *parent)
     m_series = new QLineSeries(this);
     m_series->setPen(QPen(QColor(0x38, 0xbd, 0xf8), 2));
 
-    auto *chart = new QChart();
-    chart->addSeries(m_series);
-    chart->legend()->hide();
-    chart->setBackgroundVisible(false);
-    chart->setPlotAreaBackgroundVisible(false);
-    chart->setAnimationOptions(QChart::NoAnimation);      // 实时波形不要动画，省 CPU
-    chart->setMargins(QMargins(0, 6, 0, 0));
+    m_chart = new QChart();
+    m_chart->addSeries(m_series);
+    m_chart->legend()->hide();
+    m_chart->setBackgroundVisible(false);
+    m_chart->setPlotAreaBackgroundVisible(false);
+    m_chart->setAnimationOptions(QChart::NoAnimation);    // 实时波形不要动画，省 CPU
+    m_chart->setMargins(QMargins(0, 6, 0, 0));
 
     m_axisX = new QValueAxis(this);
     m_axisX->setRange(0, 300);                      // 横轴：最近 300 个点
@@ -88,21 +113,21 @@ MainWindow::MainWindow(QWidget *parent)
     m_axisX->setGridLineVisible(false);
     m_axisX->setLinePenColor(QColor(0x26, 0x35, 0x4f));
 
-    auto *axisY = new QValueAxis(this);
-    axisY->setRange(0, 4095);                       // 纵轴：12 位 ADC 满量程
-    axisY->setTickCount(5);
-    axisY->setLabelFormat(QStringLiteral("%d"));
-    axisY->setGridLineColor(QColor(0x1b, 0x27, 0x40));
-    axisY->setLinePenColor(QColor(0x26, 0x35, 0x4f));
-    axisY->setLabelsColor(QColor(0x7f, 0x92, 0xb4));
-    axisY->setLabelsFont(QFont(QStringLiteral("Consolas"), 8));
+    m_axisY = new QValueAxis(this);
+    m_axisY->setRange(0, 4095);                     // 纵轴：12 位 ADC 满量程
+    m_axisY->setTickCount(5);
+    m_axisY->setLabelFormat(QStringLiteral("%d"));
+    m_axisY->setGridLineColor(QColor(0x1b, 0x27, 0x40));
+    m_axisY->setLinePenColor(QColor(0x26, 0x35, 0x4f));
+    m_axisY->setLabelsColor(QColor(0x7f, 0x92, 0xb4));
+    m_axisY->setLabelsFont(QFont(QStringLiteral("Consolas"), 8));
 
-    chart->addAxis(m_axisX, Qt::AlignBottom);
-    chart->addAxis(axisY, Qt::AlignLeft);
+    m_chart->addAxis(m_axisX, Qt::AlignBottom);
+    m_chart->addAxis(m_axisY, Qt::AlignLeft);
     m_series->attachAxis(m_axisX);
-    m_series->attachAxis(axisY);
+    m_series->attachAxis(m_axisY);
 
-    ui->chartArea->setChart(chart);
+    ui->chartArea->setChart(m_chart);
     ui->chartArea->setRenderHint(QPainter::Antialiasing);
     ui->chartArea->setFrameShape(QFrame::NoFrame);
     ui->chartArea->setStyleSheet(QStringLiteral("background: transparent; border: none;"));
@@ -170,26 +195,64 @@ MainWindow::MainWindow(QWidget *parent)
         m_parser->setBaudRate(0);                       // TCP 无波特率，用固定 10ms 静默窗口
         setConnectionUi(true, QStringLiteral("TCP %1").arg(peer));
         ui->statusbar->showMessage(QStringLiteral("已连接 %1，等待 $DATA 帧…").arg(peer), 5000);
+        updateModbusLinkUi();
+        updateModbusLabel();
+        // Modbus 源：刚才是"点了轮询但链路没连"，现在连上了就别让用户再点一次
+        if (m_sourceIndex == 3 && m_mbPollAfterConnect) {
+            m_mbPollAfterConnect = false;
+            startModbusPoll();
+        }
     });
     connect(m_tcp, &TcpClient::disconnected, this, [this]() {
         setConnectionUi(false, QStringLiteral("TCP 未连接"));
         ui->statusbar->showMessage(QStringLiteral("TCP 已断开"), 3000);
+        m_mbPollAfterConnect = false;
+        if (m_pollTimer && m_pollTimer->isActive()) {    // 链路断了，轮询空转发没有意义
+            m_pollTimer->stop();
+            m_retry->abort();
+            if (m_modbusButton)
+                m_modbusButton->setText(QStringLiteral("开始轮询"));
+        }
+        updateModbusLinkUi();
+        updateModbusLabel();
     });
     connect(m_tcp, &TcpClient::errorOccurred, this, [this](const QString &why) {
         setConnectionUi(false, QStringLiteral("TCP 未连接"));
         ui->statusbar->showMessage(QStringLiteral("TCP 错误：%1").arg(why), 8000);
+        m_mbPollAfterConnect = false;
+        updateModbusLinkUi();
+        updateModbusLabel();
     });
 
-    // 数据源切换：串口组 / TCP 组互斥
+    // 数据源切换：5 项（串口 / TCP / MQTT / Modbus / UDP多通道）联动控件组与显示区
+    initSourceExtras();                                 // 设备卡补充：Modbus 链路选择 + MQTT/UDP 提示
     connect(ui->sourceBox, &QComboBox::currentIndexChanged,
             this, &MainWindow::setSourceUi);
-    setSourceUi(0);                                     // 启动时按默认项摆好两组控件
+    setSourceUi(0);                                     // 启动时按默认项摆好控件
 
     // IoT 上报：MQTT 网关卡片（代码构建，插在设备卡片与波形卡片之间）
     initMqttCard();
 
     // Modbus RTU 主站卡片（代码构建，插在 MQTT 卡片与波形卡片之间）
     initModbusCard();
+
+    // UDP 多通道采集卡片（代码构建，插在波形卡片之前）
+    initMultiChannelCard();
+
+    // 三张卡片都是构造期后建的，上面 setSourceUi(0) 执行时它们还不存在，
+    // 这里卡片齐了再按当前数据源摆一次显示区（默认只留单通道波形）
+    applySourceDisplay(m_sourceIndex);
+
+    // 无人值守：AO_UDP_PORT=9001 启动即自动绑定 UDP 多通道采集
+    const int autoUdpPort = qEnvironmentVariableIntValue("AO_UDP_PORT");
+    if (autoUdpPort > 0) {
+        m_mcPort->setValue(autoUdpPort);
+        ui->sourceBox->setCurrentIndex(4);              // 切到 UDP 数据源，显示多通道卡片
+        QTimer::singleShot(600, this, [this]() {
+            if (!m_pipe->isRunning())
+                on_udpButton_clicked();
+        });
+    }
 
     // 自测模式（无人值守验证）：AO_AUTO_TCP=host:port 启动后自动连 TCP 数据源，
     // 用于与 AOSimulator 做端到端联调（AO_SELFTEST 仍可叠加）
@@ -261,6 +324,20 @@ void MainWindow::initDatabase()
             "ts      TEXT    NOT NULL,"      // 采集时间
             "value   INTEGER NOT NULL)")))   // AO 光照值
         ui->statusbar->showMessage(QStringLiteral("建表失败：%1").arg(query.lastError().text()));
+
+    // 多通道 UDP 采集表：每通道一条，带加工后的统计字段
+    if (!query.exec(QStringLiteral(
+            "CREATE TABLE IF NOT EXISTS multich_log ("
+            "id      INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "ts      TEXT    NOT NULL,"
+            "ch      INTEGER NOT NULL,"      // 通道号 0~7
+            "value   INTEGER NOT NULL,"      // 原始 AO
+            "mean    REAL,"
+            "peak    INTEGER,"
+            "minv    INTEGER,"
+            "diff    INTEGER,"
+            "lux     REAL)")))
+        ui->statusbar->showMessage(QStringLiteral("多通道建表失败：%1").arg(query.lastError().text()));
 }
 
 void MainWindow::insertRecord(qint64 value)
@@ -333,7 +410,7 @@ void MainWindow::on_clearButton_clicked()
 
 // ---------- 串口枚举 ----------
 
-void MainWindow::refreshPorts()
+void MainWindow::refreshPorts(const QString &preferPort)
 {
     ui->chuankouBox->clear();
 
@@ -351,6 +428,13 @@ void MainWindow::refreshPorts()
         if (!info.description().isEmpty())
             label += QStringLiteral("  —  ") + info.description();  // 如 "USB-SERIAL CH340"
         ui->chuankouBox->addItem(label, info.portName()); // 显示带描述的全文，userData 存干净的端口名
+    }
+
+    // 重建后尽量还原原选择：端口还在就选回来（刷新不该丢掉用户的选择）
+    if (!preferPort.isEmpty()) {
+        const int idx = ui->chuankouBox->findData(preferPort);
+        if (idx >= 0)
+            ui->chuankouBox->setCurrentIndex(idx);
     }
 }
 
@@ -371,11 +455,45 @@ void MainWindow::on_openButton_clicked()
         return;
     }
 
+    // 串口列表是"上次刷新"的快照。换 USB 口后 Windows 会重新分配端口号（COM7 → COM3 这种），
+    // 对着已经不存在的旧端口 open() 只会拿到"拒绝访问"，看起来像驱动/权限问题。
+    // 所以打开前按系统实时状态重建列表：端口还在就保留，变了就自动切到唯一的 USB 转串口。
+    const QString want = ui->chuankouBox->currentData().toString();
+    refreshPorts(want);
+    QString portName = ui->chuankouBox->currentData().toString();
+
     // 未检测到串口时 currentData 是无效的，取出来是空串
-    const QString portName = ui->chuankouBox->currentData().toString();
     if (portName.isEmpty()) {
-        ui->statusbar->showMessage(QStringLiteral("请先选择有效串口"), 3000);
+        ui->statusbar->showMessage(
+            QStringLiteral("未检测到串口：确认 USB-TTL 插好（设备管理器里无黄色感叹号），再点【刷新】"), 8000);
         return;
+    }
+
+    if (!want.isEmpty() && portName != want) {
+        // 旧端口消失了：只有"新列表里恰好一个 USB 转串口"才自动切，多个让用户自己选，免得开错口
+        int usbCount = 0;
+        QString usbPort;
+        for (int i = 0; i < ui->chuankouBox->count(); ++i) {
+            const QString label = ui->chuankouBox->itemText(i);
+            if (label.contains(QStringLiteral("USB"), Qt::CaseInsensitive)
+                || label.contains(QStringLiteral("CH340"), Qt::CaseInsensitive)
+                || label.contains(QStringLiteral("CP210"), Qt::CaseInsensitive)
+                || label.contains(QStringLiteral("FTDI"), Qt::CaseInsensitive)) {
+                ++usbCount;
+                usbPort = ui->chuankouBox->itemData(i).toString();
+            }
+        }
+        if (usbCount == 1 && !usbPort.isEmpty()) {
+            ui->chuankouBox->setCurrentIndex(ui->chuankouBox->findData(usbPort));
+            portName = usbPort;
+            ui->statusbar->showMessage(
+                QStringLiteral("端口随 USB 口变了：%1 → %2，已自动切换").arg(want, portName), 6000);
+        } else {
+            ui->statusbar->showMessage(
+                QStringLiteral("端口 %1 已不存在（换 USB 口会重新分配），请在设备卡重新选择")
+                    .arg(want), 8000);
+            return;
+        }
     }
 
     m_serial->setPortName(portName);
@@ -391,13 +509,26 @@ void MainWindow::on_openButton_clicked()
         // 按错误类型给排查提示，和 Windows 上"拒绝访问"的经验对上
         QString why;
         if (m_serial->error() == QSerialPort::PermissionError)
-            why = QStringLiteral("被其他程序占用（串口调试助手/另一个实例）");
+            why = QStringLiteral("端口被另一个程序独占");
         else if (m_serial->error() == QSerialPort::DeviceNotFoundError)
-            why = QStringLiteral("设备不存在（可能已被拔出）");
+            why = QStringLiteral("设备不存在（可能已被拔出，或换了 USB 口后端口号变了）");
         else
             why = m_serial->errorString();
         setConnectionUi(false, QStringLiteral("打开失败"));
         ui->statusbar->showMessage(QStringLiteral("打开失败：%1").arg(why), 5000);
+
+        // 原因藏在窗口最底部状态栏，很容易被忽略（"打开失败"胶囊只说明结果不说明原因），
+        // 所以失败时直接弹出来，并给出按命中率排序的排查项。
+        QMessageBox::warning(
+            this, QStringLiteral("打开 %1 失败").arg(portName),
+            QStringLiteral("%1\n\n原因：%2\n\n"
+                           "排查顺序：\n"
+                           "1. 串口同一时刻只能被一个程序占用 —— 关掉「串口调试助手」并确认进程已退出"
+                           "（这类应用点关闭窗口不一定退进程，任务管理器里结束它）\n"
+                           "2. 另一个 AoMonitor 实例可能已经开着这个口\n"
+                           "3. 换过 USB 口的话端口号会重新分配，点【刷新】重新选\n"
+                           "4. 设备管理器里看 CH340 有没有黄色感叹号（驱动）")
+                .arg(portName, why));
         return;
     }
 
@@ -414,8 +545,10 @@ void MainWindow::setConnectionUi(bool connected, const QString &detail)
                                            : QStringLiteral("color:#5b6b87;"));
     ui->statusLabel->setText(detail);
 
-    // 当前数据源是 TCP 时，状态胶囊挂的是 tcpButton，别把 openButton 的文案改乱
-    if (ui->sourceBox->currentIndex() == 1) {
+    // 当前生效链路是 TCP 时（TCP 源，或 Modbus 选了 TCP 链路），状态胶囊挂 tcpButton
+    const bool tcpActive = (m_sourceIndex == 1) ||
+                           (m_sourceIndex == 3 && mbLinkIsTcp(m_modbusMode));
+    if (tcpActive) {
         ui->tcpButton->setText(connected ? QStringLiteral("断开 TCP")
                                          : QStringLiteral("连接 TCP"));
     } else {
@@ -428,11 +561,64 @@ void MainWindow::setConnectionUi(bool connected, const QString &detail)
     }
 }
 
-// ---------- 数据源切换 ----------
+// ---------- 数据源切换（5 项） ----------
+
+void MainWindow::initSourceExtras()
+{
+    // Modbus 的链路选择（串口/TCP+地址端口）已经放进 Modbus 卡片内，
+    // 设备卡只放非链路源的提示标签，避免两处"链路"下拉各说一套。
+    m_sourceHint = new QLabel(ui->deviceCard);
+    m_sourceHint->setObjectName(QStringLiteral("sourceHint"));
+
+    // deviceLayout 里 sourceBox 是第 2 个 item（前面是 sourceLabel），插在其后
+    ui->deviceLayout->insertWidget(2, m_sourceHint);
+    m_sourceHint->setVisible(false);
+}
+
+
+// 显示区只显示当前数据源对应采集的数据：
+// 0串口 / 1TCP / 2MQTT / 3Modbus → 单通道波形(chart+GL)+数值卡
+// 4UDP多通道 → 多通道卡片(8曲线+统计表)，单通道波形隐藏
+void MainWindow::applySourceDisplay(int index)
+{
+    const bool isMqtt   = (index == 2);
+    const bool isModbus = (index == 3);
+    const bool isMc     = (index == 4);
+    const bool showSingle = !isMc;          // 只有 UDP 多通道源不看单通道波形
+
+    if (m_mqttCard)
+        m_mqttCard->setVisible(isMqtt);
+    if (m_modbusCard)
+        m_modbusCard->setVisible(isModbus);
+    if (m_mcCard)
+        m_mcCard->setVisible(isMc);
+    ui->dataCard->setVisible(showSingle);
+
+    // chartSplitLayout 是布局，不能 setVisible；逐个隐藏其中的 widget
+    ui->chartCard->setVisible(showSingle);
+    // OpenGL 波形只有一条缓冲区，画不了多设备；MQTT 模式藏掉，交给 QtCharts 多线
+    ui->glCard->setVisible(showSingle && !isMqtt);
+
+    if (m_chart) {
+        if (isMqtt) {
+            m_chart->legend()->setVisible(true);        // 图例 = 设备名
+            m_chart->legend()->setAlignment(Qt::AlignBottom);
+            m_axisX->setLabelsVisible(true);            // MQTT 的 X 是真实时间，标出来
+            m_axisX->setRange(0, 12000);
+            m_series->setVisible(false);                // 单通道数据不混进设备时间轴
+        } else {
+            resetMqttSeries();
+            m_chart->legend()->hide();
+            m_axisX->setLabelsVisible(false);
+            m_axisX->setRange(0, 300);
+            m_series->setVisible(true);
+        }
+    }
+}
 
 void MainWindow::setSourceUi(int index)
 {
-    const bool serialTab = (index == 0);
+    m_sourceIndex = index;
 
     // 切数据源就把轮询停掉：发送通道变了，继续轮询会往错的一路写
     if (m_pollTimer && m_pollTimer->isActive()) {
@@ -445,35 +631,56 @@ void MainWindow::setSourceUi(int index)
     if (m_tcpFramer)
         m_tcpFramer->reset();
 
-    // 两组控件互斥"显示"而不是只禁用：两组合计约 1540px，卡片只有 1160px，
+    // index: 0=串口 1=TCP 2=MQTT 3=Modbus 4=UDP多通道
+    // 串口/TCP 是物理链路；Modbus 的链路(串口/TCP+地址端口)在 Modbus 卡片里选，
+    // 因此 Modbus 源只借用设备卡的串口控件组，TCP 端点不在这里显示（卡片内自带）。
+    const bool isModbus = (index == 3);
+    const bool isHint   = (index == 2 || index == 3 || index == 4);
+    const bool useSerial = (index == 0) ||
+                           (isModbus && !mbLinkIsTcp(m_modbusMode));
+    const bool useTcp    = (index == 1);
+    const bool tcpInUse  = useTcp || (isModbus && mbLinkIsTcp(m_modbusMode));
+
+    // 设备卡控件互斥"显示"而不是只禁用：两组合计约 1540px，卡片只有 1160px，
     // 同时显示会让布局把控件压到重叠（串口下拉框的长文本会糊到"波特率"上）
     const QList<QWidget *> serialWidgets = {
         ui->hSep1, ui->label_2, ui->chuankouBox, ui->refreshButton,
         ui->label_3, ui->botelvBox, ui->openButton, ui->hSep2
     };
     for (QWidget *w : serialWidgets)
-        w->setVisible(serialTab);
+        w->setVisible(useSerial);
 
     const QList<QWidget *> tcpWidgets = {
         ui->hostLabel, ui->hostEdit, ui->portLabel, ui->portSpin, ui->tcpButton
     };
     for (QWidget *w : tcpWidgets)
-        w->setVisible(!serialTab);
+        w->setVisible(useTcp);
 
-    // 右侧说明文字原来占一行宽度，窗口缩小时会引发布局溢出重叠，
-    // 改成卡片 tooltip：信息还在，不占布局
-    ui->deviceCard->setToolTip(serialTab
+    if (m_sourceHint) {
+        m_sourceHint->setVisible(isHint);
+        if (isHint) {
+            m_sourceHint->setText(index == 2
+                ? QStringLiteral("MQTT 源：在下方「IoT 上报·MQTT」卡片连接 Broker，自动订阅 ao/#")
+                : index == 3
+                    ? QStringLiteral("链路/主机/端口 → 下方 Modbus 卡片")
+                    : QStringLiteral("UDP 源：在下方「多通道光敏采集·UDP」卡片点【启动采集】"));
+        }
+    }
+
+    ui->deviceCard->setToolTip(useSerial
         ? QStringLiteral("8 数据位 · 无校验 · 1 停止位")
-        : QStringLiteral("TCP Client · 连 AOSimulator 模拟器"));
+        : (useTcp ? QStringLiteral("TCP Client · 连 AOSimulator 模拟器")
+                  : QStringLiteral("连接操作在下方对应数据源卡片")));
 
-    // 切走时把另一路断干净：连接态只允许存在一个数据源
-    if (!serialTab && m_serial->isOpen()) {
+    // 切走时把不该在用的链路断干净：连接态只允许存在一个物理链路
+    if (!useSerial && m_serial->isOpen()) {
         m_serial->close();
         m_parser->reset();
-        ui->statusbar->showMessage(QStringLiteral("已切到 TCP，串口已关闭"), 3000);
-    } else if (serialTab && m_tcp->isConnected()) {
+        ui->statusbar->showMessage(QStringLiteral("链路已切换，串口关闭"), 3000);
+    }
+    if (!tcpInUse && m_tcp->isConnected()) {
         m_tcp->disconnectFromHost();
-        ui->statusbar->showMessage(QStringLiteral("已切到串口，TCP 已断开"), 3000);
+        ui->statusbar->showMessage(QStringLiteral("链路已切换，TCP 断开"), 3000);
     }
 
     // 摆正状态胶囊
@@ -484,10 +691,13 @@ void MainWindow::setSourceUi(int index)
     } else if (m_tcp->isConnected()) {
         setConnectionUi(true, QStringLiteral("TCP %1").arg(m_tcp->peer()));
     } else {
-        setConnectionUi(false, serialTab ? QStringLiteral("串口未连接")
-                                         : QStringLiteral("TCP 未连接"));
+        setConnectionUi(false, index == 2 ? QStringLiteral("MQTT 未连接")
+                         : index == 4 ? QStringLiteral("UDP 未启动")
+                         : tcpInUse ? QStringLiteral("TCP 未连接")
+                                    : QStringLiteral("串口未连接"));
     }
 
+    applySourceDisplay(index);              // 显示区只留当前数据源的卡片
     updateModbusLabel();                    // 卡片已建好时才生效，构造早期自动跳过
 }
 
@@ -510,6 +720,98 @@ void MainWindow::on_tcpButton_clicked()
     ui->statusbar->showMessage(
         QStringLiteral("正在连接 %1:%2 …").arg(host).arg(ui->portSpin->value()), 5000);
     m_tcp->connectTo(host, static_cast<quint16>(ui->portSpin->value()));
+}
+
+// MQTT 数据源：订阅 ao/# 收设备农场数据。
+// 多台设备各自上报，必须按设备分曲线——全塞进一条线只是把各设备数值按到达顺序
+// 交替串起来，既不是任何一台的真实趋势，也没有物理意义。
+// 时间轴用报文 ts（各设备共享同一绝对时钟，才能对齐），首帧作相对零点。
+void MainWindow::onMqttMessage(const QString &topic, const QByteArray &payload)
+{
+    if (m_sourceIndex != 2)                 // 非 MQTT 数据源：MQTT 只作上报出口
+        return;
+    if (topic.startsWith(QStringLiteral("ao/gateway/")))
+        return;                             // 本机网关自己的回声
+
+    QJsonParseError err;
+    const QJsonDocument doc = QJsonDocument::fromJson(payload, &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject())
+        return;
+    const QJsonObject obj = doc.object();
+    const QJsonValue aoVal = obj.value(QStringLiteral("ao"));
+    if (!aoVal.isDouble())
+        return;
+
+    // 设备标识：优先 payload.device，缺省取 topic 第二段（ao/<device>/light）
+    QString dev = obj.value(QStringLiteral("device")).toString();
+    if (dev.isEmpty()) {
+        const QStringList parts = topic.split(QLatin1Char('/'));
+        if (parts.size() >= 2)
+            dev = parts.at(1);
+    }
+    if (dev.isEmpty())
+        dev = QStringLiteral("mqtt");
+
+    // X = 相对时间（ms）。报文无 ts 时退回本机时钟，保证同一时间基准
+    double absMs = double(QDateTime::currentMSecsSinceEpoch());
+    const QDateTime dt = QDateTime::fromString(
+        obj.value(QStringLiteral("ts")).toString(), Qt::ISODateWithMs);
+    if (dt.isValid())
+        absMs = double(dt.toMSecsSinceEpoch());
+    if (m_mqttBaseTs < 0.0)
+        m_mqttBaseTs = absMs;
+    const double x = absMs - m_mqttBaseTs;
+
+    const qint64 ao = qBound<qint64>(qint64(0),
+                                     static_cast<qint64>(aoVal.toDouble()),
+                                     qint64(4095));
+
+    // 按设备取/建曲线（最多 8 台，对应的颜色与 UDP 通道一致）
+    QLineSeries *s = m_mqttSeries.value(dev, nullptr);
+    if (!s) {
+        if (m_mqttSeries.size() >= 8)
+            return;
+        static const QColor colors[8] = {
+            QColor(0x38,0xbd,0xf8), QColor(0xff,0x6b,0x6b), QColor(0x4d,0xe0,0x9a),
+            QColor(0xff,0xc1,0x07), QColor(0xb3,0x88,0xff), QColor(0xff,0x8a,0x3d),
+            QColor(0x26,0xc6,0xda), QColor(0xf4,0x72,0xa0)
+        };
+        s = new QLineSeries(m_chart);
+        s->setName(dev);
+        s->setPen(QPen(colors[m_mqttSeries.size() % 8], 2));
+        m_chart->addSeries(s);
+        s->attachAxis(m_axisX);
+        s->attachAxis(m_axisY);
+        m_mqttSeries.insert(dev, s);
+        ui->statusbar->showMessage(
+            QStringLiteral("MQTT 设备接入：%1（共 %2 台）").arg(dev).arg(m_mqttSeries.size()), 3000);
+    }
+    s->append(x, double(ao));
+
+    // 12s 时间窗：所有设备共用一条 X 轴，只按最新 x 前移
+    const double win = 12000.0;
+    for (QLineSeries *ls : m_mqttSeries) {
+        int drop = 0;
+        while (drop < ls->count() && ls->at(drop).x() < x - win)
+            ++drop;
+        if (drop > 0)
+            ls->removePoints(0, drop);
+    }
+    m_axisX->setRange(qMax(0.0, x - win), qMax(win, x));
+
+    m_lastValue = ao;
+    ui->AONumber->setText(ModbusRtuParser::formatValue(ao));
+}
+
+// 切出 MQTT 数据源：拆掉按设备的曲线，恢复单通道 X 轴（点计数模式）
+void MainWindow::resetMqttSeries()
+{
+    for (QLineSeries *s : m_mqttSeries) {
+        m_chart->removeSeries(s);
+        s->deleteLater();
+    }
+    m_mqttSeries.clear();
+    m_mqttBaseTs = -1.0;
 }
 
 // ---------- IoT 上报：MQTT 网关 ----------
@@ -535,12 +837,37 @@ void MainWindow::initMqttCard()
         // 上线即宣告（retain 覆盖掉遗嘱留下的 offline）
         m_mqtt->publish(QStringLiteral("ao/gateway/status"),
                         QByteArrayLiteral("online"), 1, true);
+        // MQTT 作为数据源：订阅模拟器设备农场的光照主题。
+        // 过滤在 onMqttMessage 里做：跳过 ao/gateway/（自己发的回声）。
+        m_mqtt->subscribe(QStringLiteral("ao/#"), 0);
+        m_mqttSubscribed = true;
+        if (m_sourceIndex == 2)                     // MQTT 数据源：胶囊同步在线
+            setConnectionUi(true, QStringLiteral("MQTT %1").arg(peer));
+        if (m_mqttButton) {                         // 已连接 → 按钮变"断开 Broker"
+            m_mqttButton->setText(QStringLiteral("断开 Broker"));
+            m_mqttButton->setProperty("connected", true);
+            m_mqttButton->style()->unpolish(m_mqttButton);   // 动态属性改完必须重新抛光
+            m_mqttButton->style()->polish(m_mqttButton);
+            m_mqttButton->update();
+        }
         ui->statusbar->showMessage(
-            QStringLiteral("MQTT 已连接 %1 · 遗嘱已挂载 · 离线缓存 %2 条将补发")
+            QStringLiteral("MQTT 已连接 %1 · 已订阅 ao/# · 遗嘱已挂载 · 离线缓存 %2 条")
                 .arg(peer).arg(m_mqtt->offlineCount()), 5000);
         updateMqttLabel();
     });
+    connect(m_mqtt, &MqttClient::messageReceived,
+            this, &MainWindow::onMqttMessage);
     connect(m_mqtt, &MqttClient::disconnected, this, [this]() {
+        m_mqttSubscribed = false;               // 会话失效，重连后由 connected 重新订阅
+        if (m_sourceIndex == 2)                 // MQTT 数据源：胶囊回离线
+            setConnectionUi(false, QStringLiteral("MQTT 未连接"));
+        if (m_mqttButton) {                     // 断开 → 按钮回"连接 Broker"
+            m_mqttButton->setText(QStringLiteral("连接 Broker"));
+            m_mqttButton->setProperty("connected", false);
+            m_mqttButton->style()->unpolish(m_mqttButton);
+            m_mqttButton->style()->polish(m_mqttButton);
+            m_mqttButton->update();
+        }
         ui->statusbar->showMessage(
             QStringLiteral("MQTT 断开：后续数据进离线缓存，重连后自动补发"), 4000);
         updateMqttLabel();
@@ -550,6 +877,13 @@ void MainWindow::initMqttCard()
         updateMqttLabel();
     });
     connect(m_mqtt, &MqttClient::errorOccurred, this, [this](const QString &why) {
+        if (m_mqttButton && !m_mqtt->isConnected()) {   // 连接失败：按钮回"连接 Broker"
+            m_mqttButton->setText(QStringLiteral("连接 Broker"));
+            m_mqttButton->setProperty("connected", false);
+            m_mqttButton->style()->unpolish(m_mqttButton);
+            m_mqttButton->style()->polish(m_mqttButton);
+            m_mqttButton->update();
+        }
         ui->statusbar->showMessage(QStringLiteral("MQTT：%1").arg(why), 6000);
         updateMqttLabel();
     });
@@ -602,6 +936,7 @@ void MainWindow::initMqttCard()
         const quint16 port = colon > 0 ? autoMqtt.mid(colon + 1).toUShort() : 1883;
         m_mqttHost->setText(host);
         m_mqttPort->setValue(port);
+        ui->sourceBox->setCurrentIndex(2);              // 切到 MQTT 数据源，显示 MQTT 卡片
         QTimer::singleShot(800, this, [this, host, port]() {
             m_mqtt->connectTo(host, port);
         });
@@ -631,8 +966,11 @@ void MainWindow::updateMqttLabel()
         return;
     if (m_mqtt->isConnected()) {
         m_mqttStatus->setText(QStringLiteral(
-            "已连接 %1 · 已确认 %2 · 在途 %3 · 主题 ao/gateway/light")
-            .arg(m_mqtt->peer()).arg(m_mqttPublished)
+            "已连接 %1 · %2 · 已确认 %3 · 在途 %4")
+            .arg(m_mqtt->peer())
+            .arg(m_mqttSubscribed ? QStringLiteral("已订阅 ao/#")
+                                  : QStringLiteral("订阅中…"))
+            .arg(m_mqttPublished)
             .arg(m_mqtt->inflightCount()));
     } else if (!m_mqtt->peer().isEmpty()) {
         m_mqttStatus->setText(QStringLiteral(
@@ -676,7 +1014,7 @@ void MainWindow::initModbusCard()
     m_modbusPeriod = new QSpinBox(m_modbusCard);
     m_modbusPeriod->setRange(50, 60000);
     m_modbusPeriod->setSingleStep(100);
-    m_modbusPeriod->setValue(1000);
+    m_modbusPeriod->setValue(200);                      // 默认 200ms：与固件 AO 刷新周期一致
     m_modbusPeriod->setSuffix(QStringLiteral(" ms"));
     row->addWidget(m_modbusPeriod);
 
@@ -684,9 +1022,10 @@ void MainWindow::initModbusCard()
     m_modbusTimeout = new QSpinBox(m_modbusCard);
     m_modbusTimeout->setRange(50, 60000);
     m_modbusTimeout->setSingleStep(50);
-    m_modbusTimeout->setValue(400);                     // 工业常用 200~500ms
+    m_modbusTimeout->setValue(100);                     // 默认 100ms：9600 下一帧往返约 25ms，留 4 倍余量
     m_modbusTimeout->setSuffix(QStringLiteral(" ms"));
-    m_modbusTimeout->setToolTip(QStringLiteral("发出请求后等多久判丢帧；超时即重发"));
+    m_modbusTimeout->setToolTip(QStringLiteral("发出请求后等多久判丢帧；超时即重发。"
+                                              "9600 下 8 字节请求 + 7 字节响应约 25ms，100ms 够用"));
     row->addWidget(m_modbusTimeout);
 
     row->addWidget(new QLabel(QStringLiteral("重发"), m_modbusCard));
@@ -699,10 +1038,12 @@ void MainWindow::initModbusCard()
 
     row->addWidget(new QLabel(QStringLiteral("链路"), m_modbusCard));
     m_modbusMode = new QComboBox(m_modbusCard);
-    m_modbusMode->addItem(QStringLiteral("RTU"), static_cast<int>(0));      // 串口 RTU / RTU over TCP
-    m_modbusMode->addItem(QStringLiteral("TCP/MBAP"), static_cast<int>(1)); // Modbus TCP（7B MBAP 头）
+    m_modbusMode->addItem(QStringLiteral("串口 RTU"), static_cast<int>(0));  // 串口直接 RTU
+    m_modbusMode->addItem(QStringLiteral("TCP·RTU"), static_cast<int>(1));   // RTU over TCP
+    m_modbusMode->addItem(QStringLiteral("TCP·MBAP"), static_cast<int>(2));  // 标准 Modbus TCP
     m_modbusMode->setToolTip(QStringLiteral(
-        "RTU：串口或 RTU over TCP；TCP/MBAP：标准 Modbus TCP（剥 7 字节头，无 CRC）"));
+        "串口 RTU：走设备卡的串口；TCP·RTU：RTU 帧套在 TCP 上（从站要支持）；"
+        "TCP·MBAP：标准 Modbus TCP（7 字节 MBAP 头，无 CRC），配 AOSimulator 4 · Modbus TCP 从站"));
     row->addWidget(m_modbusMode);
 
     m_modbusButton = new QPushButton(QStringLiteral("开始轮询"), m_modbusCard);
@@ -712,12 +1053,43 @@ void MainWindow::initModbusCard()
     row->addWidget(m_modbusButton);
     row->addStretch(1);
 
+    // TCP 链路的端点：就放在 Modbus 卡片里，选 TCP·RTU / TCP·MBAP 时才出现，
+    // 不用回顶部设备卡找"链路"再找端口（之前就是这么漏掉端口输入的）
+    auto *tcpRow = new QHBoxLayout();
+    tcpRow->setSpacing(6);
+    m_modbusHostLabel = new QLabel(QStringLiteral("主机"), m_modbusCard);
+    m_modbusHost = new QLineEdit(QStringLiteral("127.0.0.1"), m_modbusCard);
+    m_modbusHost->setObjectName(QStringLiteral("modbusHost"));
+    m_modbusHost->setMinimumWidth(160);
+    m_modbusHost->setPlaceholderText(QStringLiteral("从站 IP，如 127.0.0.1"));
+    m_modbusPortLabel = new QLabel(QStringLiteral("端口"), m_modbusCard);
+    m_modbusPort = new QSpinBox(m_modbusCard);
+    m_modbusPort->setRange(1, 65535);
+    // 端口默认按链路走，和 AOSimulator 两端对齐（onModbusModeChanged 里还会双向联动）：
+    //   TCP·RTU  → 9502（AOSimulator --modbus 缺省）
+    //   TCP·MBAP → 9503（AOSimulator 「4 · Modbus TCP 从站」/ --mbap 缺省）
+    m_modbusPort->setValue(9502);
+    m_modbusConn = new QPushButton(QStringLiteral("连接"), m_modbusCard);
+    m_modbusConn->setObjectName(QStringLiteral("modbusConnButton"));
+    m_modbusConn->setToolTip(QStringLiteral("建立 Modbus TCP 链路（只连一次，之后点【开始轮询】）"));
+    connect(m_modbusConn, &QPushButton::clicked, this, &MainWindow::onModbusConnClicked);
+    tcpRow->addWidget(m_modbusHostLabel);
+    tcpRow->addWidget(m_modbusHost);
+    tcpRow->addWidget(m_modbusPortLabel);
+    tcpRow->addWidget(m_modbusPort);
+    tcpRow->addWidget(m_modbusConn);
+    tcpRow->addStretch(1);
+
     auto *col = new QVBoxLayout(m_modbusCard);
     col->setSpacing(4);
     col->addLayout(row);
+    col->addLayout(tcpRow);
     m_modbusStatus = new QLabel(m_modbusCard);
     m_modbusStatus->setObjectName(QStringLiteral("modbusStatus"));
     col->addWidget(m_modbusStatus);
+
+    // TCP 端点控件跟随链路下拉显隐（串口模式全藏起来，卡片只留串口相关的）
+    updateModbusLinkUi();
     m_modbusCard->setToolTip(QStringLiteral(
         "03 读保持寄存器 · CRC16 0xA001 · 异常 0x80+功能码 · RTU 3.5 字符静默 / TCP MBAP 长度字段分帧 · 超时重发"));
 
@@ -733,12 +1105,7 @@ void MainWindow::initModbusCard()
         applyRetryCfg();
     });
     connect(m_modbusMode, qOverload<int>(&QComboBox::currentIndexChanged), this,
-            [this](int index) {
-                m_mbapMode = (index == 1);
-                m_tcpFramer->reset();
-                m_parser->reset();
-                updateModbusLabel();
-            });
+            &MainWindow::onModbusModeChanged);
 
     // 状态机：每次要发帧都走 writeModbusWire；收到响应/耗尽都记状态
     connect(m_retry, &ModbusRetryController::sendFrame,
@@ -766,18 +1133,23 @@ void MainWindow::initModbusCard()
     ui->mainLayout->insertWidget(3, m_modbusCard);
     updateModbusLabel();
 
-    // 无人值守联调：AO_MODBUS_POLL=1 启动即自动轮询；AO_MODBUS_TCP=1 走 MBAP；
-    // AO_MODBUS_TIMEOUT / AO_MODBUS_RETRIES 可覆盖超时与重发次数。
+    // 无人值守联调：AO_MODBUS_POLL=1 启动即自动轮询；AO_MODBUS_TCP=1 走 TCP·MBAP；
+    // AO_MODBUS_HOST/AO_MODBUS_PORT 可改从站端点；AO_MODBUS_TIMEOUT/RETRIES 调超时重发。
     if (qEnvironmentVariableIntValue("AO_MODBUS_TCP") > 0)
-        m_modbusMode->setCurrentIndex(1);
+        m_modbusMode->setCurrentIndex(2);
+    if (!qEnvironmentVariable("AO_MODBUS_HOST").isEmpty())
+        m_modbusHost->setText(qEnvironmentVariable("AO_MODBUS_HOST"));
+    if (qEnvironmentVariableIntValue("AO_MODBUS_PORT") > 0)
+        m_modbusPort->setValue(qEnvironmentVariableIntValue("AO_MODBUS_PORT"));
     if (qEnvironmentVariableIntValue("AO_MODBUS_TIMEOUT") > 0)
         m_modbusTimeout->setValue(qEnvironmentVariableIntValue("AO_MODBUS_TIMEOUT"));
     if (qEnvironmentVariableIntValue("AO_MODBUS_RETRIES") > 0)
         m_modbusRetries->setValue(qEnvironmentVariableIntValue("AO_MODBUS_RETRIES"));
     if (qEnvironmentVariableIntValue("AO_MODBUS_POLL") > 0) {
+        ui->sourceBox->setCurrentIndex(3);              // 切到 Modbus 数据源
         QTimer::singleShot(1500, this, [this]() {
             if (!m_pollTimer->isActive())
-                on_modbusButton_clicked();
+                on_modbusButton_clicked();              // TCP 未连时它会先连再开轮
         });
     }
 }
@@ -786,6 +1158,7 @@ void MainWindow::on_modbusButton_clicked()
 {
     if (m_pollTimer->isActive()) {
         m_pollTimer->stop();
+        m_mbPollAfterConnect = false;
         m_retry->abort();                               // 停轮询即取消在途重发
         m_modbusButton->setText(QStringLiteral("开始轮询"));
         ui->statusbar->showMessage(QStringLiteral("Modbus 轮询已停止"), 3000);
@@ -793,17 +1166,115 @@ void MainWindow::on_modbusButton_clicked()
         return;
     }
 
-    if (!m_serial->isOpen() && !m_tcp->isConnected()) {
-        ui->statusbar->showMessage(QStringLiteral("串口/TCP 均未连接，无法轮询"), 3000);
+    // TCP 链路还没连：先连，连上后由 connected 信号接着开轮（不用手点两次）
+    if (mbLinkIsTcp(m_modbusMode) && !m_tcp->isConnected()) {
+        m_mbPollAfterConnect = true;
+        onModbusConnClicked();
         return;
     }
 
+    if (!m_serial->isOpen() && !m_tcp->isConnected()) {
+        // 串口链路：用户已选好端口就直接帮他打开。原来是弹"串口未打开，无法轮询"，
+        // 但 Modbus 卡片上看不到【打开串口】按钮（在设备卡里），很容易被当成"连不上"。
+        if (!mbLinkIsTcp(m_modbusMode)) {
+            on_openButton_clicked();                     // 内部失败会在状态栏给出原因
+            if (!m_serial->isOpen()) {
+                ui->statusbar->showMessage(
+                    QStringLiteral("串口未就绪：设备卡里要选到 USB-TTL 的 COM 口"
+                                   "（只有蓝牙 COM5/COM6 说明 CH340 没被识别）"), 8000);
+                return;
+            }
+        } else {
+            ui->statusbar->showMessage(
+                QStringLiteral("Modbus TCP 未连接：先填主机/端口再点【连接】"), 4000);
+            return;
+        }
+    }
+
+    startModbusPoll();
+}
+
+void MainWindow::startModbusPoll()
+{
     m_pollTimer->start(m_modbusPeriod->value());
     m_modbusButton->setText(QStringLiteral("停止轮询"));
     sendModbusPoll();                                    // 立即发第一帧，不等一个周期
     ui->statusbar->showMessage(
         QStringLiteral("Modbus 轮询已启动：%1 ms/次").arg(m_modbusPeriod->value()), 3000);
     updateModbusLabel();
+}
+
+// Modbus 卡片内链路下拉切换：串口 RTU / TCP·RTU / TCP·MBAP
+void MainWindow::onModbusModeChanged(int index)
+{
+    m_mbapMode = (index == 2);                           // 只有 TCP·MBAP 才剥 MBAP 头
+    m_tcpFramer->reset();
+    m_parser->reset();
+
+    // 链路切换就把轮询停掉：帧格式都变了，继续发只会全喂错
+    if (m_pollTimer && m_pollTimer->isActive()) {
+        m_pollTimer->stop();
+        m_retry->abort();
+        if (m_modbusButton)
+            m_modbusButton->setText(QStringLiteral("开始轮询"));
+    }
+
+    // 端口默认值跟着链路走，和 AOSimulator 的两个默认对齐：
+    //   TCP·RTU  → 9502（--modbus 不带 --mbap）
+    //   TCP·MBAP → 9503（GUI「4 · Modbus TCP 从站」/ --modbus --mbap）
+    // 只有当前值还是"某个默认值"时才自动切，用户手填过的端口不动。
+    if (m_modbusPort) {
+        const int cur  = m_modbusPort->value();
+        const int want = (index == 2) ? 9503 : 9502;
+        if ((cur == 9502 || cur == 9503) && cur != want)
+            m_modbusPort->setValue(want);
+    }
+
+    // 串口链路上不该挂着 TCP 连接（只允许一条物理链路活着）
+    if (!mbLinkIsTcp(m_modbusMode) && m_tcp->isConnected())
+        m_tcp->disconnectFromHost();
+
+    updateModbusLinkUi();
+    if (m_sourceIndex == 3)
+        setSourceUi(3);                                  // 刷新设备卡串口组 + 状态胶囊
+    updateModbusLabel();
+}
+
+void MainWindow::onModbusConnClicked()
+{
+    if (!m_modbusHost || !m_modbusPort || !m_modbusConn)
+        return;
+
+    if (m_tcp->isConnected()) {
+        m_mbPollAfterConnect = false;
+        m_tcp->disconnectFromHost();
+        return;
+    }
+
+    const QString host = m_modbusHost->text().trimmed();
+    if (host.isEmpty()) {
+        ui->statusbar->showMessage(QStringLiteral("请先填写从站 IP"), 3000);
+        return;
+    }
+    ui->statusbar->showMessage(
+        QStringLiteral("正在连接 Modbus TCP 从站 %1:%2 …")
+            .arg(host).arg(m_modbusPort->value()), 5000);
+    m_tcp->connectTo(host, static_cast<quint16>(m_modbusPort->value()));
+}
+
+// TCP 端点控件的显隐与按钮文案（Modbus 卡片内）
+void MainWindow::updateModbusLinkUi()
+{
+    if (!m_modbusMode || !m_modbusHost || !m_modbusPort || !m_modbusConn)
+        return;
+    const bool tcp = (m_modbusMode->currentIndex() >= 1);
+    m_modbusHostLabel->setVisible(tcp);
+    m_modbusHost->setVisible(tcp);
+    m_modbusPortLabel->setVisible(tcp);
+    m_modbusPort->setVisible(tcp);
+    m_modbusConn->setVisible(tcp);
+    m_modbusConn->setText(m_tcp->isConnected() ? QStringLiteral("断开")
+                                              : QStringLiteral("连接"));
 }
 
 void MainWindow::sendModbusPoll()
@@ -863,14 +1334,359 @@ void MainWindow::onModbusDecoded(const ModbusFrame &frame)
     updateModbusLabel();
 }
 
+// ==================== UDP 多通道光敏采集 ====================
+
+void MainWindow::initMultiChannelCard()
+{
+    m_mcCard = new QGroupBox(QStringLiteral("多通道光敏采集 · UDP（8 通道并发）"), this);
+
+    // --- 第一行：控制参数 ---
+    auto *ctrl = new QHBoxLayout();
+    ctrl->setSpacing(6);
+    ctrl->addWidget(new QLabel(QStringLiteral("端口"), m_mcCard));
+    m_mcPort = new QSpinBox(m_mcCard);
+    m_mcPort->setObjectName(QStringLiteral("mcPort"));
+    m_mcPort->setRange(1024, 65535);
+    m_mcPort->setValue(9001);
+    m_mcPort->setToolTip(QStringLiteral("UDP 监听端口，AOSimulator 的 UDP 推流往这里发"));
+    ctrl->addWidget(m_mcPort);
+
+    ctrl->addWidget(new QLabel(QStringLiteral("死区"), m_mcCard));
+    m_mcDeadzone = new QSpinBox(m_mcCard);
+    m_mcDeadzone->setObjectName(QStringLiteral("mcDeadzone"));
+    m_mcDeadzone->setRange(0, 4095);
+    m_mcDeadzone->setValue(8);
+    m_mcDeadzone->setToolTip(QStringLiteral("同通道相邻两值差 < 死区则丢弃（抖动抑制），0=不过滤"));
+    ctrl->addWidget(m_mcDeadzone);
+
+    ctrl->addWidget(new QLabel(QStringLiteral("窗口"), m_mcCard));
+    m_mcWindow = new QSpinBox(m_mcCard);
+    m_mcWindow->setRange(2, 512);
+    m_mcWindow->setValue(64);
+    m_mcWindow->setToolTip(QStringLiteral("滑动均值/峰谷统计的窗口点数"));
+    ctrl->addWidget(m_mcWindow);
+
+    ctrl->addWidget(new QLabel(QStringLiteral("lux满程"), m_mcCard));
+    m_mcLuxScale = new QDoubleSpinBox(m_mcCard);
+    m_mcLuxScale->setRange(1.0, 1000000.0);
+    m_mcLuxScale->setValue(10000.0);
+    m_mcLuxScale->setDecimals(0);
+    m_mcLuxScale->setToolTip(QStringLiteral("AO=4095 时换算的照度 lux（平方曲线）"));
+    ctrl->addWidget(m_mcLuxScale);
+
+    m_udpButton = new QPushButton(QStringLiteral("启动采集"), m_mcCard);
+    m_udpButton->setObjectName(QStringLiteral("udpButton"));
+    connect(m_udpButton, &QPushButton::clicked, this, &MainWindow::on_udpButton_clicked);
+    ctrl->addWidget(m_udpButton);
+
+    auto *exportBtn = new QPushButton(QStringLiteral("导出多通道 CSV"), m_mcCard);
+    exportBtn->setObjectName(QStringLiteral("exportMultiButton"));
+    connect(exportBtn, &QPushButton::clicked, this, &MainWindow::on_exportMultiButton_clicked);
+    ctrl->addWidget(exportBtn);
+    ctrl->addStretch(1);
+
+    // --- 第二行：8 通道曲线（QtCharts，8 条 QLineSeries） ---
+    auto *chart = new QChart();
+    // 不再用 chart title（省 ~24px 纵向空间给绘图区），通道含义由图例表达
+    chart->legend()->setVisible(true);
+    chart->legend()->setAlignment(Qt::AlignBottom);
+    chart->legend()->setLabelColor(QColor(0x7f, 0x92, 0xb4));
+    chart->setAnimationOptions(QChart::NoAnimation);
+    chart->setBackgroundVisible(false);
+
+    static const QColor chColors[8] = {
+        QColor(0x38,0xbd,0xf8), QColor(0xff,0x6b,0x6b), QColor(0x4d,0xe0,0x9a),
+        QColor(0xff,0xc1,0x07), QColor(0xb3,0x88,0xff), QColor(0xff,0x8a,0x3d),
+        QColor(0x26,0xc6,0xda), QColor(0xf4,0x72,0xa0)
+    };
+    m_mcSeries.clear();
+    for (int ch = 0; ch < MultiChannelProcessor::kChannels; ++ch) {
+        auto *s = new QLineSeries(chart);
+        s->setName(QStringLiteral("CH%1").arg(ch));
+        s->setPen(QPen(chColors[ch], 2));
+        chart->addSeries(s);
+        m_mcSeries.append(s);
+    }
+    auto *axisX = new QValueAxis(chart);
+    axisX->setRange(0, 300);
+    axisX->setLabelsVisible(false);
+    axisX->setGridLineVisible(false);
+    auto *axisY = new QValueAxis(chart);
+    axisY->setRange(0, 4095);
+    axisY->setLabelFormat(QStringLiteral("%d"));
+    axisY->setTitleText(QStringLiteral("AO"));
+    chart->addAxis(axisX, Qt::AlignBottom);
+    chart->addAxis(axisY, Qt::AlignLeft);
+    for (QLineSeries *s : m_mcSeries) {
+        s->attachAxis(axisX);
+        s->attachAxis(axisY);
+    }
+
+    auto *chartView = new QChartView(chart, m_mcCard);
+    chartView->setObjectName(QStringLiteral("mcChart"));
+    // 曲线固定 250（无 chart title，绘图区约 200px），剩余纵向空间全给 8 行统计表
+    chartView->setFixedHeight(250);
+    chartView->setRenderHint(QPainter::Antialiasing);
+
+    // --- 第三行：8 通道统计表 ---
+    m_mcTable = new QTableWidget(MultiChannelProcessor::kChannels, 8, m_mcCard);
+    m_mcTable->setObjectName(QStringLiteral("mcTable"));
+    m_mcTable->setVerticalHeaderLabels({
+        QStringLiteral("CH0"), QStringLiteral("CH1"), QStringLiteral("CH2"), QStringLiteral("CH3"),
+        QStringLiteral("CH4"), QStringLiteral("CH5"), QStringLiteral("CH6"), QStringLiteral("CH7")});
+    m_mcTable->setHorizontalHeaderLabels({
+        QStringLiteral("当前"), QStringLiteral("均值"), QStringLiteral("峰值"), QStringLiteral("最小"),
+        QStringLiteral("差分"), QStringLiteral("lux"), QStringLiteral("接受"), QStringLiteral("过滤")});
+    m_mcTable->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    m_mcTable->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
+    m_mcTable->verticalHeader()->setDefaultSectionSize(28);   // 8 行 × 28 + 表头 ≈ 264
+    m_mcTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_mcTable->setSelectionMode(QAbstractItemView::NoSelection);
+    // 不再限高：8 通道一次全显示，纵向滚动条常关（行数固定就 8 行）
+    m_mcTable->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_mcTable->setMinimumHeight(264);
+    for (int r = 0; r < m_mcTable->rowCount(); ++r)
+        for (int c = 0; c < m_mcTable->columnCount(); ++c)
+            m_mcTable->setItem(r, c, new QTableWidgetItem(QStringLiteral("--")));
+    refreshMultiTable();
+
+    m_mcStatus = new QLabel(m_mcCard);
+    m_mcStatus->setObjectName(QStringLiteral("mcStatus"));
+
+    auto *col = new QVBoxLayout(m_mcCard);
+    col->setSpacing(6);
+    col->addLayout(ctrl);
+    col->addWidget(chartView);          // 曲线固定 150~190
+    col->addWidget(m_mcTable, 1);       // 表格吃掉剩余高度，8 行一次全显示
+    col->addWidget(m_mcStatus);
+    m_mcCard->setToolTip(QStringLiteral(
+        "报文 AO,<ch>,<val>; · 分号分隔，一包可含多帧 · 范围校验 0~4095 + 死区过滤 · 加工后入库 multich_log"));
+
+    // mainLayout 顶层：0=标题 1=设备卡 2=MQTT卡 3=Modbus卡 4=波形卡 → 插在波形前
+    ui->mainLayout->insertWidget(4, m_mcCard);
+
+    // 统计表 1s 刷一次，别每帧刷 UI（8 通道高频时 UI 会成为瓶颈）
+    m_mcRefreshTimer = new QTimer(this);
+    m_mcRefreshTimer->setInterval(1000);
+    connect(m_mcRefreshTimer, &QTimer::timeout, this, [this]() {
+        refreshMultiTable();
+        updateMultiLabel();
+    });
+
+    updateMultiLabel();
+}
+
+void MainWindow::on_udpButton_clicked()
+{
+    if (m_pipe->isRunning()) {
+        m_pipe->stop();
+        m_mcRefreshTimer->stop();
+        return;                                   // stopped 信号里收尾 UI
+    }
+
+    // 并发管线：RX 线程绑定 + 起 N 个 worker（每通道一个私有 processor）
+    const quint16 port = m_pipe->start(
+        static_cast<quint16>(m_mcPort->value()),
+        m_mcDeadzone->value(), m_mcWindow->value(), m_mcLuxScale->value(), true, 8);
+    if (port == 0)
+        return;                                   // pipelineError 已提示
+}
+
+void MainWindow::onPipelineStarted(quint16 port)
+{
+    m_mcRefreshTimer->start();
+    m_udpButton->setText(QStringLiteral("停止采集"));
+    if (m_sourceIndex == 4)                     // UDP 数据源：胶囊同步为"采集中"
+        setConnectionUi(true, QStringLiteral("UDP :%1").arg(port));
+    ui->statusbar->showMessage(
+        QStringLiteral("SEQ 并发采集已启动 · 0.0.0.0:%1 · RX线程+8 worker").arg(port), 4000);
+    updateMultiLabel();
+}
+
+void MainWindow::onPipelineStopped()
+{
+    m_mcRefreshTimer->stop();
+    for (int i = 0; i < 8; ++i) m_hasResult[i] = false;
+    refreshMultiTable();
+    m_udpButton->setText(QStringLiteral("启动采集"));
+    if (m_sourceIndex == 4)                     // UDP 数据源：胶囊回"未启动"
+        setConnectionUi(false, QStringLiteral("UDP 未启动"));
+    updateMultiLabel();
+}
+
+void MainWindow::onPipelineResult(const UdpChannelResult &r)
+{
+    // 主线程：worker 已完成死区/统计/lux 加工，这里只做入库 + 时基对齐显示
+    if (r.ch < 0 || r.ch >= 8)
+        return;
+    m_latestResult[r.ch] = r;                 // 缓存给统计表
+    m_hasResult[r.ch] = true;
+    insertMultiRecord(r.ch, r.raw, r.stats);
+
+    if (r.ch >= m_mcSeries.size())
+        return;
+    QLineSeries *s = m_mcSeries[r.ch];
+    // X 轴用报文统一时标 ts（毫秒），不再用到达点计数 —— 图真正跟着时间走
+    const qreal x = qreal(r.ts);
+    s->append(x, r.raw);
+    // 时间窗口：保留最近 12 秒（12000ms），按 ts 淘汰
+    const qreal cutoff = x - 12000.0;
+    while (s->count() > 1 && s->at(0).x() < cutoff)
+        s->removePoints(0, 1);
+    // X 轴范围跟随最新时标滚动
+    if (auto *axis = qobject_cast<QValueAxis *>(s->attachedAxes().value(0))) {
+        axis->setRange(qMax(0.0, cutoff), qMax(12000.0, x));
+        axis->setLabelFormat(QStringLiteral("%.0f"));
+        axis->setLabelsVisible(true);
+    }
+}
+
+void MainWindow::onPipelineError(const QString &why)
+{
+    ui->statusbar->showMessage(why, 3000);
+}
+
+void MainWindow::onUdpChannelData(int ch, qint64 value)
+{
+    // 兼容旧路径（单线程接收器，GUI 不再走这里；留作回退/对照）
+    Q_UNUSED(ch); Q_UNUSED(value);
+}
+
+void MainWindow::onUdpBadData(const QString &why)
+{
+    ui->statusbar->showMessage(why, 3000);
+}
+
+void MainWindow::insertMultiRecord(int ch, qint64 value,
+                                   const MultiChannelProcessor::ChannelStats &st)
+{
+    QSqlDatabase db = QSqlDatabase::database();
+    if (!db.isOpen()) return;
+    QSqlQuery q(db);
+    q.prepare(QStringLiteral(
+        "INSERT INTO multich_log (ts, ch, value, mean, peak, minv, diff, lux) "
+        "VALUES (:ts,:ch,:value,:mean,:peak,:minv,:diff,:lux)"));
+    q.bindValue(QStringLiteral(":ts"), QDateTime::currentDateTime().toString(Qt::ISODateWithMs));
+    q.bindValue(QStringLiteral(":ch"), ch);
+    q.bindValue(QStringLiteral(":value"), value);
+    q.bindValue(QStringLiteral(":mean"), st.mean);
+    q.bindValue(QStringLiteral(":peak"), st.peak);
+    q.bindValue(QStringLiteral(":minv"), st.minimum);
+    q.bindValue(QStringLiteral(":diff"), st.diff);
+    q.bindValue(QStringLiteral(":lux"), st.lux);
+    if (!q.exec())
+        ui->statusbar->showMessage(QStringLiteral("多通道入库失败：%1").arg(q.lastError().text()), 5000);
+}
+
+void MainWindow::refreshMultiTable()
+{
+    if (!m_mcTable) return;
+    for (int ch = 0; ch < MultiChannelProcessor::kChannels; ++ch) {
+        auto set = [this, ch](int col, const QString &v) {
+            if (QTableWidgetItem *it = m_mcTable->item(ch, col))
+                it->setText(v);
+        };
+        // 优先读并发管线 worker 的最新加工结果；未收到则回退旧 processor
+        if (!m_hasResult[ch]) {
+            const auto stOld = m_mc->stats(ch);
+            if (!stOld.valid) {
+                for (int c = 0; c < 8; ++c) set(c, QStringLiteral("--"));
+                continue;
+            }
+            set(0, QString::number(stOld.current));
+            set(1, QString::number(stOld.mean, 'f', 1));
+            set(2, QString::number(stOld.peak));
+            set(3, QString::number(stOld.minimum));
+            set(4, QString::number(stOld.diff));
+            set(5, QString::number(stOld.lux, 'f', 0));
+            set(6, QString::number(stOld.accepted));
+            set(7, QString::number(stOld.filtered));
+            continue;
+        }
+        const auto st = m_latestResult[ch].stats;
+        set(0, QString::number(st.current));
+        set(1, QString::number(st.mean, 'f', 1));
+        set(2, QString::number(st.peak));
+        set(3, QString::number(st.minimum));
+        set(4, QString::number(st.diff));
+        set(5, QString::number(st.lux, 'f', 0));
+        set(6, QString::number(st.accepted));
+        set(7, QString::number(st.filtered));
+    }
+}
+
+
+void MainWindow::on_exportMultiButton_clicked()
+{
+    const QString path = QFileDialog::getSaveFileName(
+        this, QStringLiteral("导出多通道数据"),
+        QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_hhmmss")) + QStringLiteral("_multi.csv"),
+        QStringLiteral("CSV 文件 (*.csv)"));
+    if (path.isEmpty()) return;
+
+    QSqlDatabase db = QSqlDatabase::database();
+    if (!db.isOpen()) {
+        ui->statusbar->showMessage(QStringLiteral("数据库未打开"), 3000);
+        return;
+    }
+    QSqlQuery q(db);
+    if (!q.exec(QStringLiteral("SELECT ts,ch,value,mean,peak,minv,diff,lux FROM multich_log ORDER BY id"))) {
+        ui->statusbar->showMessage(QStringLiteral("查询失败：%1").arg(q.lastError().text()), 5000);
+        return;
+    }
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        ui->statusbar->showMessage(QStringLiteral("无法创建文件：%1").arg(f.errorString()), 5000);
+        return;
+    }
+    QTextStream out(&f);
+    out.setEncoding(QStringConverter::Utf8);
+    out.setGenerateByteOrderMark(true);
+    out << QStringLiteral("时间,通道,原始值,均值,峰值,最小,差分,lux\n");
+    qint64 rows = 0;
+    while (q.next()) {
+        for (int c = 0; c < 8; ++c) {
+            out << q.value(c).toString();
+            if (c < 7) out << ',';
+        }
+        out << '\n';
+        ++rows;
+    }
+    f.close();
+    ui->statusbar->showMessage(QStringLiteral("已导出 %1 条多通道记录 → %2").arg(rows).arg(path), 5000);
+}
+
+void MainWindow::updateMultiLabel()
+{
+    if (!m_mcStatus) return;
+    const auto st = m_pipe->status();
+    m_mcStatus->setText(QStringLiteral(
+        "%1 · :%2 · 收包%3 帧%4 · 坏%5 · 丢%6 乱%7 重%8 · 加工%9 溢%10")
+        .arg(st.running ? QStringLiteral("采集中") : QStringLiteral("已停止"))
+        .arg(st.running ? QString::number(st.port) : QStringLiteral("--"))
+        .arg(st.frames)
+        .arg(st.fields)
+        .arg(st.bad)
+        .arg(st.lost)
+        .arg(st.outOfOrder)
+        .arg(st.duplicate)
+        .arg(st.processed)
+        .arg(st.dropped));
+}
+
 void MainWindow::updateModbusLabel()
 {
     if (!m_modbusStatus)
         return;
     const QString link = m_serial->isOpen()
                              ? QStringLiteral("串口 %1").arg(m_serial->portName())
-                             : (m_tcp->isConnected() ? QStringLiteral("TCP %1").arg(m_tcp->peer())
-                                                     : QStringLiteral("未连接"));
+                             : (m_tcp->isConnected()
+                                    ? QStringLiteral("TCP %1").arg(m_tcp->peer())
+                                    : (mbLinkIsTcp(m_modbusMode) && m_modbusHost
+                                           ? QStringLiteral("TCP %1:%2 未连接")
+                                                 .arg(m_modbusHost->text().trimmed())
+                                                 .arg(m_modbusPort->value())
+                                           : QStringLiteral("串口未打开")));
     const QString proto = m_mbapMode ? QStringLiteral("TCP/MBAP") : QStringLiteral("RTU");
     m_modbusStatus->setText(
         QStringLiteral("%1 · %2 %3 · 地址 %4 寄存器 %5 · 正常 %6 · 异常/坏帧 %7 · 重发 %8 超时 %9 · 最近值 %10")
@@ -990,8 +1806,14 @@ void MainWindow::updatePerfLabel()
         return v >= 10.0 ? QString::number(v, 'f', 1) : QString::number(v, 'f', 2);
     };
     // 两个卡片脚注各显示自己的数字，视线不用来回跳
-    ui->chartStat->setText(QStringLiteral("300 点窗口　%1 fps　%2 ms/帧")
-                               .arg(num(m_chartFps), num(m_chartMs)));
+    if (m_sourceIndex == 2) {          // MQTT：X 是真实时间，不是 300 点窗口
+        ui->chartStat->setText(QStringLiteral("12s 时间窗 · %1 台设备　%2 fps　%3 ms/帧")
+                                   .arg(m_mqttSeries.size())
+                                   .arg(num(m_chartFps), num(m_chartMs)));
+    } else {
+        ui->chartStat->setText(QStringLiteral("300 点窗口　%1 fps　%2 ms/帧")
+                                   .arg(num(m_chartFps), num(m_chartMs)));
+    }
     ui->glStat->setText(QStringLiteral("300 点窗口　%1 fps　%2 ms/帧")
                             .arg(num(m_glFps), QString::number(m_glMs, 'f', 3)));
 }
