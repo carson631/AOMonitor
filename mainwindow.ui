@@ -214,6 +214,11 @@
           <string>UDP多通道</string>
          </property>
         </item>
+        <item>
+         <property name="text">
+          <string>UDP多端口</string>
+         </property>
+        </item>
        </widget>
       </item>
       <item>

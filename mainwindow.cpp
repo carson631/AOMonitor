@@ -60,6 +60,7 @@ MainWindow::MainWindow(QWidget *parent)
     , m_tcpFramer(new ModbusTcpFramer(this))
     , m_retry(new ModbusRetryController(this))
     , m_pipe(new UdpPipeline(this))     // UDP 并发管线：RX 线程 + SPSC + 线程池
+    , m_portPipe(new UdpPortPipeline(this)) // UDP 多端口管线：每端口一个 socket/队列/worker
     , m_udp(new UdpReceiver(this))      // 旧单线程接收器（保留兼容）
     , m_mc(new MultiChannelProcessor(this)) // 旧 8 通道加工（保留兼容）
 {
@@ -81,6 +82,12 @@ MainWindow::MainWindow(QWidget *parent)
     connect(m_pipe, &UdpPipeline::pipelineError, this, &MainWindow::onPipelineError);
     connect(m_pipe, &UdpPipeline::started, this, &MainWindow::onPipelineStarted);
     connect(m_pipe, &UdpPipeline::stopped, this, &MainWindow::onPipelineStopped);
+
+    // UDP 多端口管线：每端口一路，结果直接进该端口的缓冲/曲线
+    connect(m_portPipe, &UdpPortPipeline::portResult, this, &MainWindow::onPortResult);
+    connect(m_portPipe, &UdpPortPipeline::pipelineError, this, &MainWindow::onPipelineError);
+    connect(m_portPipe, &UdpPortPipeline::started, this, &MainWindow::onPortStarted);
+    connect(m_portPipe, &UdpPortPipeline::stopped, this, &MainWindow::onPortStopped);
 
     // 波特率下拉框：常用值，默认 9600（与 STM32 端 Serial.c 一致）
     const QList<qint32> bauds = {
@@ -248,6 +255,9 @@ MainWindow::MainWindow(QWidget *parent)
     // UDP 多通道采集卡片（代码构建，插在波形卡片之前）
     initMultiChannelCard();
 
+    // UDP 多端口采集卡片（每端口 1 通道，只画波形不显示统计表）
+    initMultiPortCard();
+
     // 三张卡片都是构造期后建的，上面 setSourceUi(0) 执行时它们还不存在，
     // 这里卡片齐了再按当前数据源摆一次显示区（默认只留单通道波形）
     applySourceDisplay(m_sourceIndex);
@@ -278,10 +288,13 @@ MainWindow::MainWindow(QWidget *parent)
         }
     }
 
-    // 多通道入库攒批：500ms 一次事务提交，不再每帧 prepare/exec
+    // 多通道/多端口入库攒批：500ms 一次事务提交，不再每帧 prepare/exec
     m_dbTimer = new QTimer(this);
     m_dbTimer->setInterval(500);
-    connect(m_dbTimer, &QTimer::timeout, this, &MainWindow::flushMultiDb);
+    connect(m_dbTimer, &QTimer::timeout, this, [this]() {
+        flushMultiDb();
+        flushPortDb();
+    });
     m_dbTimer->start();
 
     // 无人值守：AO_UDP_PORT=9001 启动即自动绑定 UDP 多通道采集
@@ -293,6 +306,23 @@ MainWindow::MainWindow(QWidget *parent)
             if (!m_pipe->isRunning())
                 on_udpButton_clicked();
         });
+    }
+
+    // 无人值守：AO_UDP_PORTS=9001[:10] 启动即绑多端口采集（默认 9001 起 10 个端口）
+    const QString autoPorts = qEnvironmentVariable("AO_UDP_PORTS").trimmed();
+    if (!autoPorts.isEmpty()) {
+        const int colon = autoPorts.indexOf(QLatin1Char(':'));
+        const int base = (colon > 0 ? autoPorts.left(colon) : autoPorts).toInt();
+        const int cnt  = colon > 0 ? autoPorts.mid(colon + 1).toInt() : 10;
+        if (base > 0) {
+            m_mpBasePort->setValue(base);
+            m_mpCount->setValue(qBound(1, cnt, UdpPortPipeline::kMaxPorts));
+            ui->sourceBox->setCurrentIndex(5);          // 切到「UDP多端口」数据源
+            QTimer::singleShot(600, this, [this]() {
+                if (!m_portPipe->isRunning())
+                    on_mpButton_clicked();
+            });
+        }
     }
 
     // 自测模式（无人值守验证）：AO_AUTO_TCP=host:port 启动后自动连 TCP 数据源，
@@ -347,7 +377,16 @@ MainWindow::MainWindow(QWidget *parent)
 
 MainWindow::~MainWindow()
 {
-    flushMultiDb();     // 退出前把没落盘的多通道数据补交，别丢最后半秒
+    // 先停两条 UDP 管线再拆界面：它们 stop() 时会 emit stopped()，而 stopped 接的
+    // 是 MainWindow 的成员槽。如果等到子对象析构阶段再停，MainWindow 的析构已经跑过，
+    // 那个槽会命中 Qt 的 "Called object is not of the correct type" 断言（已在退出时踩到）。
+    if (m_pipe && m_pipe->isRunning())
+        m_pipe->stop();
+    if (m_portPipe && m_portPipe->isRunning())
+        m_portPipe->stop();
+
+    flushMultiDb();     // 退出前把没落盘的数据补交，别丢最后半秒
+    flushPortDb();      // 必须在 delete ui 之前：入库失败要往状态栏写提示
     delete ui;          // m_serial 有父对象，不用手动 delete
 }
 
@@ -383,6 +422,21 @@ void MainWindow::initDatabase()
             "diff    INTEGER,"
             "lux     REAL)")))
         ui->statusbar->showMessage(QStringLiteral("多通道建表失败：%1").arg(query.lastError().text()));
+
+    // UDP 多端口采集表：每端口一条（port 是端口号，不是 0~7 的通道号），
+    // 单独一张表，避免和 8 通道 multich_log 混在一起分不清来源
+    if (!query.exec(QStringLiteral(
+            "CREATE TABLE IF NOT EXISTS port_log ("
+            "id      INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "ts      TEXT    NOT NULL,"
+            "port    INTEGER NOT NULL,"      // UDP 端口号 9001~9010
+            "value   INTEGER NOT NULL,"
+            "mean    REAL,"
+            "peak    INTEGER,"
+            "minv    INTEGER,"
+            "diff    INTEGER,"
+            "lux     REAL)")))
+        ui->statusbar->showMessage(QStringLiteral("多端口建表失败：%1").arg(query.lastError().text()));
 }
 
 void MainWindow::insertRecord(qint64 value)
@@ -624,12 +678,14 @@ void MainWindow::initSourceExtras()
 // 显示区只显示当前数据源对应采集的数据：
 // 0串口 / 1TCP / 2MQTT / 3Modbus → 单通道波形(chart+GL)+数值卡
 // 4UDP多通道 → 多通道卡片(8曲线+统计表)，单通道波形隐藏
+// 5UDP多端口 → 多端口卡片(N 端口各一条曲线，无统计表)，单通道波形隐藏
 void MainWindow::applySourceDisplay(int index)
 {
     const bool isMqtt   = (index == 2);
     const bool isModbus = (index == 3);
     const bool isMc     = (index == 4);
-    const bool showSingle = !isMc;          // 只有 UDP 多通道源不看单通道波形
+    const bool isMp     = (index == 5);
+    const bool showSingle = !isMc && !isMp;  // 多通道/多端口源不看单通道波形
 
     if (m_mqttCard)
         m_mqttCard->setVisible(isMqtt);
@@ -637,6 +693,8 @@ void MainWindow::applySourceDisplay(int index)
         m_modbusCard->setVisible(isModbus);
     if (m_mcCard)
         m_mcCard->setVisible(isMc);
+    if (m_mpCard)
+        m_mpCard->setVisible(isMp);
     ui->dataCard->setVisible(showSingle);
 
     // chartSplitLayout 是布局，不能 setVisible；逐个隐藏其中的 widget
@@ -679,11 +737,11 @@ void MainWindow::setSourceUi(int index)
     if (m_tcpFramer)
         m_tcpFramer->reset();
 
-    // index: 0=串口 1=TCP 2=MQTT 3=Modbus 4=UDP多通道
+    // index: 0=串口 1=TCP 2=MQTT 3=Modbus 4=UDP多通道 5=UDP多端口
     // 串口/TCP 是物理链路；Modbus 的链路(串口/TCP+地址端口)在 Modbus 卡片里选，
     // 因此 Modbus 源只借用设备卡的串口控件组，TCP 端点不在这里显示（卡片内自带）。
     const bool isModbus = (index == 3);
-    const bool isHint   = (index == 2 || index == 3 || index == 4);
+    const bool isHint   = (index == 2 || index == 3 || index == 4 || index == 5);
     const bool useSerial = (index == 0) ||
                            (isModbus && !mbLinkIsTcp(m_modbusMode));
     const bool useTcp    = (index == 1);
@@ -711,7 +769,9 @@ void MainWindow::setSourceUi(int index)
                 ? QStringLiteral("MQTT 源：在下方「IoT 上报·MQTT」卡片连接 Broker，自动订阅 ao/#")
                 : index == 3
                     ? QStringLiteral("链路/主机/端口 → 下方 Modbus 卡片")
-                    : QStringLiteral("UDP 源：在下方「多通道光敏采集·UDP」卡片点【启动采集】"));
+                : index == 4
+                    ? QStringLiteral("UDP 源：在下方「多通道光敏采集·UDP」卡片点【启动采集】")
+                    : QStringLiteral("UDP 多端口源：在下方「多端口光敏采集·UDP」卡片点【启动采集】"));
         }
     }
 
@@ -741,6 +801,7 @@ void MainWindow::setSourceUi(int index)
     } else {
         setConnectionUi(false, index == 2 ? QStringLiteral("MQTT 未连接")
                          : index == 4 ? QStringLiteral("UDP 未启动")
+                         : index == 5 ? QStringLiteral("UDP 多端口 未启动")
                          : tcpInUse ? QStringLiteral("TCP 未连接")
                                     : QStringLiteral("串口未连接"));
     }
@@ -1771,6 +1832,349 @@ void MainWindow::updateMultiLabel()
         .arg(st.dropped));
 }
 
+// ==================== UDP 多端口光敏采集（每端口 1 通道） ====================
+//
+// 与「UDP 多通道」的关系：处理链路同构（RX 线程 → 每路一条 SPSC → worker 池 →
+// 主线程），区别只在分流键 —— 那边是一个 socket 按报文 ch 分 8 路，这边是 N 个
+// socket、端口号本身就是通道号。所以显示上只保留波形图：每端口一条曲线，
+// N 路共享同一时基（发送端用同一个毫秒时钟打 ts），不需要统计表。
+
+void MainWindow::initMultiPortCard()
+{
+    m_mpCard = new QGroupBox(QStringLiteral("多端口光敏采集 · UDP（每端口 1 通道）"), this);
+
+    auto *ctrl = new QHBoxLayout();
+    ctrl->setSpacing(6);
+    ctrl->addWidget(new QLabel(QStringLiteral("起始端口"), m_mpCard));
+    m_mpBasePort = new QSpinBox(m_mpCard);
+    m_mpBasePort->setObjectName(QStringLiteral("mpBasePort"));
+    m_mpBasePort->setRange(1024, 65500);
+    m_mpBasePort->setValue(9001);
+    m_mpBasePort->setToolTip(QStringLiteral("AOSimulator 多端口推流的目标端口从这里开始"));
+    ctrl->addWidget(m_mpBasePort);
+
+    ctrl->addWidget(new QLabel(QStringLiteral("端口数"), m_mpCard));
+    m_mpCount = new QSpinBox(m_mpCard);
+    m_mpCount->setObjectName(QStringLiteral("mpPortCount"));
+    m_mpCount->setRange(1, UdpPortPipeline::kMaxPorts);
+    m_mpCount->setValue(10);                       // 默认 9001~9010
+    m_mpCount->setSuffix(QStringLiteral(" 个"));
+    m_mpCount->setToolTip(QStringLiteral("从起始端口起连续绑这么多个端口，每个端口一路数据"));
+    ctrl->addWidget(m_mpCount);
+
+    ctrl->addWidget(new QLabel(QStringLiteral("死区"), m_mpCard));
+    m_mpDeadzone = new QSpinBox(m_mpCard);
+    m_mpDeadzone->setObjectName(QStringLiteral("mpDeadzone"));
+    m_mpDeadzone->setRange(0, 4095);
+    m_mpDeadzone->setValue(8);
+    ctrl->addWidget(m_mpDeadzone);
+
+    ctrl->addWidget(new QLabel(QStringLiteral("窗口"), m_mpCard));
+    m_mpWindow = new QSpinBox(m_mpCard);
+    m_mpWindow->setObjectName(QStringLiteral("mpWindow"));
+    m_mpWindow->setRange(2, 512);
+    m_mpWindow->setValue(64);
+    ctrl->addWidget(m_mpWindow);
+
+    m_mpButton = new QPushButton(QStringLiteral("启动采集"), m_mpCard);
+    m_mpButton->setObjectName(QStringLiteral("mpButton"));
+    connect(m_mpButton, &QPushButton::clicked, this, &MainWindow::on_mpButton_clicked);
+    ctrl->addWidget(m_mpButton);
+
+    auto *exportBtn = new QPushButton(QStringLiteral("导出端口 CSV"), m_mpCard);
+    exportBtn->setObjectName(QStringLiteral("exportPortButton"));
+    connect(exportBtn, &QPushButton::clicked, this, &MainWindow::on_exportPortButton_clicked);
+    ctrl->addWidget(exportBtn);
+    ctrl->addStretch(1);
+
+    // ---- 波形区（只有波形，没有统计表）----
+    m_mpChart = new QChart();
+    m_mpChart->legend()->setVisible(false);         // 还没建曲线（启动采集时才按端口数建）
+    m_mpChart->legend()->setAlignment(Qt::AlignBottom);
+    m_mpChart->legend()->setLabelColor(QColor(0x7f, 0x92, 0xb4));
+    m_mpChart->legend()->setFont(QFont(QStringLiteral("Consolas"), 8));
+    m_mpChart->setAnimationOptions(QChart::NoAnimation);
+    m_mpChart->setBackgroundVisible(false);
+
+    auto *axisX = new QValueAxis(m_mpChart);
+    axisX->setRange(0, 12);                        // 12s 时间窗（相对窗口左端）
+    axisX->setTickCount(7);
+    axisX->setLabelFormat(QStringLiteral("%.0f s"));
+    axisX->setLabelsColor(QColor(0x7f, 0x92, 0xb4));
+    axisX->setLabelsFont(QFont(QStringLiteral("Consolas"), 8));
+    axisX->setGridLineVisible(false);
+    m_mpAxisX = axisX;
+
+    auto *axisY = new QValueAxis(m_mpChart);
+    axisY->setRange(0, 4095);
+    axisY->setLabelFormat(QStringLiteral("%d"));
+    axisY->setTitleText(QStringLiteral("AO"));
+    m_mpChart->addAxis(axisX, Qt::AlignBottom);
+    m_mpChart->addAxis(axisY, Qt::AlignLeft);
+
+    m_mpChartView = new QChartView(m_mpChart, m_mpCard);
+    m_mpChartView->setObjectName(QStringLiteral("mpChart"));
+    m_mpChartView->setRenderHint(QPainter::Antialiasing);
+    // 与多通道卡片相同的两个优化标志；MinimalViewportUpdate 滚动时会留残影，不加
+    m_mpChartView->setOptimizationFlags(QGraphicsView::DontSavePainterState
+                                        | QGraphicsView::DontAdjustForAntialiasing);
+    m_mpChartView->setMinimumHeight(260);
+
+    m_mpStatus = new QLabel(m_mpCard);
+    m_mpStatus->setObjectName(QStringLiteral("mpStatus"));
+    m_mpStatus->setWordWrap(true);
+
+    auto *col = new QVBoxLayout(m_mpCard);
+    col->setSpacing(6);
+    col->addLayout(ctrl);
+    col->addWidget(m_mpChartView, 1);               // 没有表格，曲线吃掉整个剩余高度
+    col->addWidget(m_mpStatus);
+    m_mpCard->setToolTip(QStringLiteral(
+        "每个端口一条独立 SEQ 二进制流（ch 恒 0，端口号即通道号）· 端口各自一份序号校验 · "
+        "加工后入库 port_log"));
+
+    // mainLayout：0=标题 1=设备卡 2=MQTT 3=Modbus 4=多通道卡 → 插在多通道之后、波形之前
+    ui->mainLayout->insertWidget(5, m_mpCard);
+
+    // 状态行 1s 刷一次（10 路高频时别每帧 setText）
+    m_mpLabelTimer = new QTimer(this);
+    m_mpLabelTimer->setInterval(1000);
+    connect(m_mpLabelTimer, &QTimer::timeout, this, &MainWindow::updatePortLabel);
+    updatePortLabel();
+}
+
+void MainWindow::rebuildPortSeries(int portCount, quint16 basePort)
+{
+    if (!m_mpChart)
+        return;
+
+    for (QLineSeries *s : m_mpSeries) {
+        m_mpChart->removeSeries(s);
+        delete s;
+    }
+    m_mpSeries.clear();
+    m_mpBuf.clear();
+    m_mpPorts.clear();
+    m_mpDirty.clear();
+    m_mpDrawnTs.clear();
+
+    // 10 路以上要保证颜色可分辨：前 8 个沿用多通道卡片的配色，之后补深绿/棕
+    static const QColor kPal[16] = {
+        QColor(0x38,0xbd,0xf8), QColor(0xff,0x6b,0x6b), QColor(0x4d,0xe0,0x9a),
+        QColor(0xff,0xc1,0x07), QColor(0xb3,0x88,0xff), QColor(0xff,0x8a,0x3d),
+        QColor(0x26,0xc6,0xda), QColor(0xf4,0x72,0xa0), QColor(0x9c,0xdc,0x14),
+        QColor(0xc8,0x8a,0x4b), QColor(0x00,0xbf,0xa5), QColor(0xe8,0x7a,0x9c),
+        QColor(0x7c,0x9c,0xff), QColor(0xd4,0x4d,0x8f), QColor(0x6e,0xd1,0x6e),
+        QColor(0xb0,0xa0,0x60)
+    };
+
+    QValueAxis *axisY = qobject_cast<QValueAxis *>(m_mpChart->axes(Qt::Vertical).value(0));
+    for (int i = 0; i < portCount; ++i) {
+        const quint16 port = quint16(basePort + quint32(i));
+        auto *s = new QLineSeries(m_mpChart);
+        s->setName(QString::number(port));          // 图例直接用端口号
+        s->setPen(QPen(kPal[i % 16], 2));
+        m_mpChart->addSeries(s);
+        s->attachAxis(m_mpAxisX);
+        if (axisY)
+            s->attachAxis(axisY);
+        m_mpSeries.append(s);
+        m_mpBuf.append(SeriesBuffer(8192));
+        m_mpPorts.append(port);
+        m_mpDirty.append(false);
+        m_mpDrawnTs.append(0);
+    }
+    m_mpDrawnOrigin = -1;
+    if (!m_mpSeries.isEmpty())
+        m_mpChart->legend()->setVisible(true);      // 有曲线才显示图例（图例即端口号）
+}
+
+void MainWindow::on_mpButton_clicked()
+{
+    if (m_portPipe->isRunning()) {
+        m_portPipe->stop();
+        m_mpLabelTimer->stop();
+        return;                                   // stopped 信号里收尾 UI
+    }
+
+    const quint16 base = static_cast<quint16>(m_mpBasePort->value());
+    const int n = m_mpCount->value();
+    rebuildPortSeries(n, base);                   // 端口数可改：曲线/缓冲按当前设置重建
+
+    const int bound = m_portPipe->start(base, n, m_mpDeadzone->value(),
+                                        m_mpWindow->value(), 10000.0, true);
+    if (bound == 0)
+        return;                                   // pipelineError 已提示
+}
+
+void MainWindow::onPortStarted(quint16 basePort, int portsBound)
+{
+    for (int i = 0; i < m_mpBuf.size(); ++i) {
+        m_mpBuf[i].clear();
+        m_mpDirty[i] = false;
+        m_mpDrawnTs[i] = 0;
+        if (i < m_mpSeries.size())
+            m_mpSeries[i]->clear();
+    }
+    m_mpDrawnOrigin = -1;
+    m_mpLabelTimer->start();
+    m_mpButton->setText(QStringLiteral("停止采集"));
+    if (m_sourceIndex == 5)                       // 胶囊同步为"采集中"
+        setConnectionUi(true, QStringLiteral("UDP %1~%2")
+                                .arg(basePort)
+                                .arg(quint32(basePort) + quint32(portsBound) - 1u));
+    ui->statusbar->showMessage(
+        QStringLiteral("UDP 多端口采集已启动 · %1 个端口（:%2 起）· RX线程 + %1 worker")
+            .arg(portsBound).arg(basePort), 4000);
+    updatePortLabel();
+}
+
+void MainWindow::onPortStopped()
+{
+    flushPortDb();                                // 停机即落盘
+    m_mpLabelTimer->stop();
+    m_mpButton->setText(QStringLiteral("启动采集"));
+    if (m_sourceIndex == 5)
+        setConnectionUi(false, QStringLiteral("UDP 多端口 未启动"));
+    updatePortLabel();
+}
+
+void MainWindow::onPortResult(const UdpPortResult &r)
+{
+    // 主线程：只入队 + 写该端口的环形缓冲，不碰 QLineSeries（30Hz 定时器统一画）
+    if (r.index < 0 || r.index >= m_mpBuf.size())
+        return;
+    insertPortRecord(r.port, r.raw, r.stats);
+    m_mpBuf[r.index].push(r.ts, double(r.raw));
+    m_mpDirty[r.index] = true;
+    ++m_samplesIn;
+    ++m_samplesTotal;
+}
+
+void MainWindow::insertPortRecord(quint16 port, qint64 value,
+                                  const MultiChannelProcessor::ChannelStats &st)
+{
+    if (m_portPending.size() >= 20000)            // 兜底：不让内存无限涨
+        return;
+    m_portPending.append(QVariantList{
+        QDateTime::currentDateTime().toString(Qt::ISODateWithMs),
+        int(port), value, st.mean, st.peak, st.minimum, st.diff, st.lux });
+}
+
+void MainWindow::flushPortDb()
+{
+    if (m_portPending.isEmpty())
+        return;
+    QSqlDatabase db = QSqlDatabase::database();
+    if (!db.isOpen()) {
+        m_portPending.clear();
+        return;
+    }
+
+    QVariantList ts, port, value, mean, peak, minv, diff, lux;
+    const int n = m_portPending.size();
+    ts.reserve(n); port.reserve(n); value.reserve(n); mean.reserve(n);
+    peak.reserve(n); minv.reserve(n); diff.reserve(n); lux.reserve(n);
+    for (const QVariantList &row : m_portPending) {
+        ts.append(row.at(0));
+        port.append(row.at(1));
+        value.append(row.at(2));
+        mean.append(row.at(3));
+        peak.append(row.at(4));
+        minv.append(row.at(5));
+        diff.append(row.at(6));
+        lux.append(row.at(7));
+    }
+
+    const bool inTx = db.transaction();
+    QSqlQuery q(db);
+    q.prepare(QStringLiteral(
+        "INSERT INTO port_log (ts, port, value, mean, peak, minv, diff, lux) "
+        "VALUES (?,?,?,?,?,?,?,?)"));
+    q.addBindValue(ts);
+    q.addBindValue(port);
+    q.addBindValue(value);
+    q.addBindValue(mean);
+    q.addBindValue(peak);
+    q.addBindValue(minv);
+    q.addBindValue(diff);
+    q.addBindValue(lux);
+    if (!q.execBatch()) {
+        ui->statusbar->showMessage(QStringLiteral("多端口批量入库失败：%1").arg(q.lastError().text()), 5000);
+        if (inTx)
+            db.rollback();
+    } else if (inTx) {
+        db.commit();
+    }
+    m_portPending.clear();
+}
+
+void MainWindow::updatePortLabel()
+{
+    if (!m_mpStatus)
+        return;
+    const auto st = m_portPipe->status();
+    const QString range = st.portsBound > 0
+        ? QStringLiteral(":%1~%2").arg(st.basePort)
+              .arg(quint32(st.basePort) + quint32(st.portsBound) - 1u)
+        : QStringLiteral("--");
+    m_mpStatus->setText(QStringLiteral(
+        "%1 · %2（%3/%4 端口）· 收包%5 帧%6 · 坏%7 · 丢%8 乱%9 重%10 · 加工%11 溢%12")
+        .arg(st.running ? QStringLiteral("采集中") : QStringLiteral("已停止"))
+        .arg(range)
+        .arg(st.portsBound)
+        .arg(st.portCount)
+        .arg(st.frames)
+        .arg(st.fields)
+        .arg(st.bad)
+        .arg(st.lost)
+        .arg(st.outOfOrder)
+        .arg(st.duplicate)
+        .arg(st.processed)
+        .arg(st.dropped));
+}
+
+void MainWindow::on_exportPortButton_clicked()
+{
+    const QString path = QFileDialog::getSaveFileName(
+        this, QStringLiteral("导出多端口数据"),
+        QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_hhmmss")) + QStringLiteral("_ports.csv"),
+        QStringLiteral("CSV 文件 (*.csv)"));
+    if (path.isEmpty()) return;
+
+    flushPortDb();
+    QSqlDatabase db = QSqlDatabase::database();
+    if (!db.isOpen()) {
+        ui->statusbar->showMessage(QStringLiteral("数据库未打开"), 3000);
+        return;
+    }
+    QSqlQuery q(db);
+    if (!q.exec(QStringLiteral("SELECT ts,port,value,mean,peak,minv,diff,lux FROM port_log ORDER BY id"))) {
+        ui->statusbar->showMessage(QStringLiteral("查询失败：%1").arg(q.lastError().text()), 5000);
+        return;
+    }
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        ui->statusbar->showMessage(QStringLiteral("无法创建文件：%1").arg(f.errorString()), 5000);
+        return;
+    }
+    QTextStream out(&f);
+    out.setEncoding(QStringConverter::Utf8);
+    out.setGenerateByteOrderMark(true);
+    out << QStringLiteral("时间,端口,原始值,均值,峰值,最小,差分,lux\n");
+    qint64 rows = 0;
+    while (q.next()) {
+        for (int c = 0; c < 8; ++c) {
+            out << q.value(c).toString();
+            if (c < 7) out << ',';
+        }
+        out << '\n';
+        ++rows;
+    }
+    f.close();
+    ui->statusbar->showMessage(QStringLiteral("已导出 %1 条多端口记录 → %2").arg(rows).arg(path), 5000);
+}
+
 void MainWindow::updateModbusLabel()
 {
     if (!m_modbusStatus)
@@ -1892,6 +2296,9 @@ void MainWindow::applyFilterSetting(int index)
     for (int ch = 0; ch < 8; ++ch)
         m_dirtyMc[ch] = true;
     m_mcDrawnOrigin = -1;
+    for (int i = 0; i < m_mpDirty.size(); ++i)
+        m_mpDirty[i] = true;
+    m_mpDrawnOrigin = -1;
 
     // OpenGL 那块是环形 VBO 直接上传原始点、不做滤波（它本来就是"原始信号"对照），
     // 开着滤波时把徽标写明，免得上面对比时被当成 bug
@@ -1906,7 +2313,9 @@ int MainWindow::plotBudget(int fallback) const
 {
     // 一个点对一到两个像素就够了，画超过像素数没有意义（屏幕上根本分不出来）
     const QWidget *v = nullptr;
-    if (m_sourceIndex == 4 && m_mcChartView)
+    if (m_sourceIndex == 5 && m_mpChartView)
+        v = m_mpChartView->viewport();
+    else if (m_sourceIndex == 4 && m_mcChartView)
         v = m_mcChartView->viewport();
     else
         v = ui->chartArea->viewport();
@@ -1925,6 +2334,7 @@ void MainWindow::redrawCharts()
     switch (m_sourceIndex) {
     case 2:  drawn = redrawMqtt();   break;   // MQTT：多设备分线
     case 4:  drawn = redrawMulti();  break;   // UDP：8 通道
+    case 5:  drawn = redrawPorts();  break;   // UDP：多端口（每端口 1 通道）
     default: drawn = redrawSingle(); break;   // 串口 / TCP / Modbus
     }
 
@@ -2042,6 +2452,43 @@ int MainWindow::redrawMulti()
     m_mcDrawnOrigin = origin;
     if (m_mcAxisX && !qFuzzyCompare(m_mcAxisX->max() + 1.0, 12.0 + 1.0))
         m_mcAxisX->setRange(0.0, 12.0);              // 固定 0~12s，横轴不抖
+    return drawn;
+}
+
+int MainWindow::redrawPorts()
+{
+    if (m_mpSeries.isEmpty() || m_mpBuf.isEmpty())
+        return 0;
+
+    // N 个端口共享一条时间窗：右端取所有端口里最新的 ts，
+    // 某一路掉线时不会被它的老时标把窗口拖回去
+    qint64 newest = 0;
+    for (int i = 0; i < m_mpBuf.size(); ++i)
+        newest = qMax(newest, m_mpBuf[i].lastTs());
+    if (newest <= 0)
+        return 0;
+
+    const qint64 kWin = 12000;
+    // 预算按路数摊：N 条线分一块绘图区，摊完每路约 1 点/像素/N；
+    // 下限 300 点，否则 10Hz 这类稀疏数据会被抽成折线框（画面上能直接看出来）
+    const int perLine = qMax(300, plotBudget(400) / qMax(1, int(m_mpBuf.size())));
+    const qint64 origin = newest - kWin;
+    const bool windowMoved = (origin != m_mpDrawnOrigin);
+    int drawn = 0;
+    for (int i = 0; i < m_mpBuf.size() && i < m_mpSeries.size(); ++i) {
+        if (!m_mpDirty[i] && !windowMoved && m_mpDrawnTs[i] == m_mpBuf[i].lastTs())
+            continue;                                // 没新数据、窗口也没动，跳过
+        const QVector<QPointF> pts = Decimate::window(m_mpBuf[i], origin, newest, perLine,
+                                                      Decimate::Mode::MinMax,
+                                                      double(origin), 0.001, m_filter);
+        m_mpSeries[i]->replace(pts);
+        m_mpDrawnTs[i] = m_mpBuf[i].lastTs();
+        m_mpDirty[i] = false;
+        drawn += pts.size();
+    }
+    m_mpDrawnOrigin = origin;
+    if (m_mpAxisX && !qFuzzyCompare(m_mpAxisX->max() + 1.0, 13.0))
+        m_mpAxisX->setRange(0.0, 12.0);
     return drawn;
 }
 

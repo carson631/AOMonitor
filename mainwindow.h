@@ -15,6 +15,7 @@
 #include "seriesbuffer.h"
 #include "udpreceiver.h"
 #include "udppipeline.h"
+#include "udpportpipeline.h"
 
 QT_BEGIN_NAMESPACE
 namespace Ui {
@@ -76,6 +77,12 @@ private slots:
     void onUdpBadData(const QString &why);           // 保留：旧 UDP 坏报文（兼容）
     void on_exportMultiButton_clicked(); // 导出多通道数据为 CSV
 
+    void on_mpButton_clicked();                        // 启动/停止 UDP 多端口采集
+    void onPortResult(const UdpPortResult &r);         // 某端口加工结果 → 缓冲/入库/显示
+    void onPortStarted(quint16 basePort, int portsBound);
+    void onPortStopped();
+    void on_exportPortButton_clicked();                // 导出多端口数据为 CSV
+
 private:
     void refreshPorts(const QString &preferPort = QString());   // 枚举可用串口，填充 chuankouBox
     void initDatabase();                // 打开 SQLite + 建表（仅启动时一次）
@@ -89,6 +96,7 @@ private:
     int  redrawSingle();                // 单通道（串口/TCP/Modbus）
     int  redrawMqtt();                  // MQTT 多设备
     int  redrawMulti();                 // UDP 8 通道
+    int  redrawPorts();                 // UDP 多端口（每端口 1 通道）
     int  plotBudget(int fallback) const;// 按绘图区像素宽算"最多画多少点"
     void applyFilterSetting(int index);// 顶部"滤波"下拉 → Decimate::Filter，并触发全量重画
     void flushMultiDb();                // 多通道入库：攒批 + 单事务 + execBatch
@@ -108,6 +116,12 @@ private:
     void insertMultiRecord(int ch, qint64 value, const MultiChannelProcessor::ChannelStats &st); // 多通道入库
     void refreshMultiTable();           // 刷新 8 通道统计表
     void updateMultiLabel();            // 刷新 UDP 采集状态行
+
+    void initMultiPortCard();           // 创建 UDP 多端口卡片（只有波形，没有统计表）
+    void rebuildPortSeries(int portCount, quint16 basePort);  // 按端口数重建曲线/缓冲
+    void insertPortRecord(quint16 port, qint64 value, const MultiChannelProcessor::ChannelStats &st);
+    void flushPortDb();                 // 多端口入库：攒批 + 单事务 + execBatch
+    void updatePortLabel();             // 刷新多端口状态行
 
     Ui::MainWindow *ui;
     // 数据源切换辅助（设备卡内，代码构建）
@@ -226,5 +240,26 @@ private:
     // 并发管线每通道最新加工结果（worker → 主线程，表格读此缓存）
     UdpChannelResult m_latestResult[8];
     bool             m_hasResult[8] = {false};
+
+    // ---- UDP 多端口采集（每端口 1 通道：与多通道管线同构，只是分流键换成端口号）----
+    UdpPortPipeline *m_portPipe    = nullptr;
+    QGroupBox    *m_mpCard         = nullptr;
+    QSpinBox     *m_mpBasePort     = nullptr;   // 起始端口（默认 9001）
+    QSpinBox     *m_mpCount        = nullptr;   // 端口数（默认 10 → 9001~9010）
+    QSpinBox     *m_mpDeadzone     = nullptr;
+    QSpinBox     *m_mpWindow       = nullptr;
+    QPushButton  *m_mpButton       = nullptr;
+    QLabel       *m_mpStatus       = nullptr;
+    QChart       *m_mpChart        = nullptr;
+    QChartView   *m_mpChartView    = nullptr;
+    QValueAxis   *m_mpAxisX        = nullptr;
+    QVector<QLineSeries *> m_mpSeries;          // 每端口一条曲线
+    QVector<SeriesBuffer>  m_mpBuf;             // 每端口一个环形缓冲（ts 为报文毫秒时标）
+    QVector<quint16>       m_mpPorts;           // 槽位 → 端口号（图例/入库用）
+    QVector<bool>          m_mpDirty;           // 槽位是否有新数据待画
+    QVector<qint64>        m_mpDrawnTs;         // 上次已画的最后时标
+    qint64        m_mpDrawnOrigin = -1;         // 上次绘制的窗口左端
+    QTimer       *m_mpLabelTimer  = nullptr;    // 状态行 1s 刷新
+    QVector<QVariantList> m_portPending;        // 端口入库攒批
 };
 #endif // MAINWINDOW_H
