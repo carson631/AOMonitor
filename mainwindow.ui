@@ -88,6 +88,38 @@
        </spacer>
       </item>
       <item>
+       <widget class="QComboBox" name="filterBox">
+        <property name="toolTip">
+         <string>绘图前滤波（只影响显示，入库与原始数据不变）。窗口按时间给，内部按采样间隔换算点数；中值上限 31 点。</string>
+        </property>
+        <item>
+         <property name="text">
+          <string>滤波：关</string>
+         </property>
+        </item>
+        <item>
+         <property name="text">
+          <string>滑动平均 10 ms</string>
+         </property>
+        </item>
+        <item>
+         <property name="text">
+          <string>滑动平均 50 ms</string>
+         </property>
+        </item>
+        <item>
+         <property name="text">
+          <string>中值 10 ms</string>
+         </property>
+        </item>
+        <item>
+         <property name="text">
+          <string>中值 50 ms</string>
+         </property>
+        </item>
+       </widget>
+      </item>
+      <item>
        <widget class="QFrame" name="statusPill">
         <layout class="QHBoxLayout" name="statusPillLayout">
          <property name="leftMargin">

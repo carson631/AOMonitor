@@ -234,6 +234,11 @@ MainWindow::MainWindow(QWidget *parent)
             this, &MainWindow::setSourceUi);
     setSourceUi(0);                                     // 启动时按默认项摆好控件
 
+    // 滤波下拉：只改显示路径（Decimate::window 内部先滤波再降采样），入库数据不动。
+    // 默认 index=0 与 m_filter 的默认值（None）一致，构造期不必回填。
+    connect(ui->filterBox, &QComboBox::currentIndexChanged,
+            this, &MainWindow::applyFilterSetting);
+
     // IoT 上报：MQTT 网关卡片（代码构建，插在设备卡片与波形卡片之间）
     initMqttCard();
 
@@ -259,6 +264,19 @@ MainWindow::MainWindow(QWidget *parent)
     connect(m_drawTimer, &QTimer::timeout, this, &MainWindow::redrawCharts);
     m_drawTimer->start();
     m_rateTimer.start();
+
+    // 脚本化/截图用：AO_FILTER=ma:10 | ma:50 | median:10 | median:50，
+    // 走下拉框的既有信号链路，保证环境变量与界面状态永远一致
+    const QString filterSpec = qEnvironmentVariable("AO_FILTER").trimmed().toLower();
+    if (!filterSpec.isEmpty()) {
+        static const char *kSpecs[] = { "", "ma:10", "ma:50", "median:10", "median:50" };
+        for (int i = 1; i < int(sizeof(kSpecs) / sizeof(kSpecs[0])); ++i) {
+            if (filterSpec == QLatin1String(kSpecs[i])) {
+                ui->filterBox->setCurrentIndex(i);
+                break;
+            }
+        }
+    }
 
     // 多通道入库攒批：500ms 一次事务提交，不再每帧 prepare/exec
     m_dbTimer = new QTimer(this);
@@ -1857,6 +1875,33 @@ void MainWindow::addSample(qint64 value)
 
 // ---------- 渲染：固定频率统一重绘（图表的唯一入口） ----------
 
+void MainWindow::applyFilterSetting(int index)
+{
+    switch (index) {
+    case 1: m_filter = { Decimate::FilterMode::MovingAverage, 10.0 };  break;
+    case 2: m_filter = { Decimate::FilterMode::MovingAverage, 50.0 };  break;
+    case 3: m_filter = { Decimate::FilterMode::Median, 10.0 };         break;
+    case 4: m_filter = { Decimate::FilterMode::Median, 50.0 };         break;
+    default: m_filter = Decimate::Filter{};                            break;
+    }
+
+    // 参数一变，三路曲线全部作废重画。UDP 那一路还要复位"窗口左端"游标，
+    // 否则它按"没新数据且窗口没动"把通道跳过，看起来像滤波没生效。
+    m_dirtySingle = true;
+    m_dirtyMqtt   = true;
+    for (int ch = 0; ch < 8; ++ch)
+        m_dirtyMc[ch] = true;
+    m_mcDrawnOrigin = -1;
+
+    // OpenGL 那块是环形 VBO 直接上传原始点、不做滤波（它本来就是"原始信号"对照），
+    // 开着滤波时把徽标写明，免得上面对比时被当成 bug
+    if (ui->badgeGpu)
+        ui->badgeGpu->setText(m_filter.enabled()
+                                  ? QStringLiteral("GPU 着色器 · 原始点")
+                                  : QStringLiteral("GPU 着色器"));
+    redrawCharts();
+}
+
 int MainWindow::plotBudget(int fallback) const
 {
     // 一个点对一到两个像素就够了，画超过像素数没有意义（屏幕上根本分不出来）
@@ -1910,7 +1955,8 @@ int MainWindow::redrawSingle()
     const int   kWide = 300;
     const qint64 last = m_singleBuf.lastTs();
     QVector<QPointF> pts = Decimate::window(m_singleBuf, last - (kWide - 1), last,
-                                            kWide, Decimate::Mode::MinMax);
+                                            kWide, Decimate::Mode::MinMax,
+                                            0.0, 1.0, m_filter);
     m_series->replace(pts);
 
     const qreal x0 = pts.isEmpty() ? qreal(last - kWide + 1) : pts.first().x();
@@ -1947,7 +1993,7 @@ int MainWindow::redrawMqtt()
             // 注意 xOffset 只用窗口左端，不要再叠加首帧基准（会整体平移出屏幕）
             pts = Decimate::window(bit.value(), newest - kWin, newest, budget,
                                    Decimate::Mode::MinMax,
-                                   double(newest - kWin), 0.001);
+                                   double(newest - kWin), 0.001, m_filter);
         }
         it.value()->replace(pts);
         drawn += pts.size();
@@ -1987,7 +2033,7 @@ int MainWindow::redrawMulti()
             continue;                                // 这路没新数据、窗口也没动，不重画
         const QVector<QPointF> pts = Decimate::window(m_mcBuf[ch], origin, newest,
                                                      budget, Decimate::Mode::MinMax,
-                                                     double(origin), 0.001);
+                                                     double(origin), 0.001, m_filter);
         m_mcSeries[ch]->replace(pts);
         m_mcDrawnTs[ch] = m_mcBuf[ch].lastTs();
         m_dirtyMc[ch] = false;

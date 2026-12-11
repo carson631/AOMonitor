@@ -90,6 +90,7 @@ private:
     int  redrawMqtt();                  // MQTT 多设备
     int  redrawMulti();                 // UDP 8 通道
     int  plotBudget(int fallback) const;// 按绘图区像素宽算"最多画多少点"
+    void applyFilterSetting(int index);// 顶部"滤波"下拉 → Decimate::Filter，并触发全量重画
     void flushMultiDb();                // 多通道入库：攒批 + 单事务 + execBatch
     void setConnectionUi(bool connected, const QString &detail);   // 状态胶囊 + 打开按钮联动
     void setSourceUi(int index);        // 数据源切换：5 项联动（控件组 + 显示区卡片）
@@ -137,6 +138,7 @@ private:
     bool    m_dirtyMc[8]  = { false };
     qint64  m_mcDrawnTs[8] = { 0 };          // 上次已画的最后时标，没新数据就不重画
     qint64  m_mcDrawnOrigin = -1;            // 上次绘制用的窗口左端（窗口滑动时所有曲线都要重画）
+    Decimate::Filter m_filter;               // 绘制前滤波（关/滑动平均/中值），只在显示路径生效
     QChartView *m_mcChartView = nullptr;
     QValueAxis *m_mcAxisX     = nullptr;
 

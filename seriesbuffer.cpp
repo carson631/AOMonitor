@@ -1,5 +1,6 @@
 #include "seriesbuffer.h"
 
+#include <QVarLengthArray>
 #include <QtGlobal>
 
 #include <algorithm>
@@ -91,13 +92,75 @@ int SeriesBuffer::upperBound(qint64 ts) const
 
 namespace Decimate {
 
+int kernelSize(qint64 firstTs, qint64 lastTs, int count, const Filter &f)
+{
+    if (!f.enabled() || count < 3)
+        return 1;
+
+    // 窗口内的平均采样间隔：ts 是毫秒时得到"每点几毫秒"，是采样序号时得到 1
+    const double span = double(lastTs - firstTs);
+    const double step = span > 0.0 ? span / double(count - 1) : 1.0;
+    int k = int(std::lround(f.windowMs / qMax(step, 1e-6)));
+
+    if (k < 3)
+        k = 3;
+    if ((k & 1) == 0)
+        ++k;                                   // 奇数窗口，中位数与中心点对齐
+
+    const int cap = (f.mode == FilterMode::Median) ? 31 : 2047;
+    return qMin(k, cap);
+}
+
+void applyFilter(QVector<float> &values, int kernel, FilterMode mode)
+{
+    const int n = values.size();
+    if (kernel < 3 || n < 3 || mode == FilterMode::None)
+        return;
+
+    const int half = kernel / 2;
+    QVector<float> out(n);
+
+    if (mode == FilterMode::MovingAverage) {
+        // 滑动和：进一个出一个，O(n) 而不是 O(n·k)。
+        // 两端窗口被缓冲边界截断时按实际点数归一化，不补零，避免曲线首尾被拉低。
+        double sum = 0.0;
+        int l = 0, r = -1;
+        for (int i = 0; i < n; ++i) {
+            const int wantL = qMax(0, i - half);
+            const int wantR = qMin(n - 1, i + half);
+            while (r < wantR)
+                sum += double(values[++r]);
+            while (l < wantL)
+                sum -= double(values[l++]);
+            out[i] = float(sum / double(r - l + 1));
+        }
+        values.swap(out);
+        return;
+    }
+
+    // 中值：孤立毛刺直接消失，阶跃边沿保留（这点比平均更适合看开关量/光敏跳变）
+    QVarLengthArray<float, 32> win;
+    for (int i = 0; i < n; ++i) {
+        const int s = qMax(0, i - half);
+        const int e = qMin(n - 1, i + half);
+        win.clear();
+        for (int j = s; j <= e; ++j)
+            win.append(values[j]);
+        const int mid = win.size() / 2;
+        std::nth_element(win.begin(), win.begin() + mid, win.end());
+        out[i] = win[mid];
+    }
+    values.swap(out);
+}
+
 QVector<QPointF> window(const SeriesBuffer &buf,
                         qint64 fromTs,
                         qint64 toTs,
                         int maxPoints,
                         Mode mode,
                         double xOffset,
-                        double xScale)
+                        double xScale,
+                        const Filter &filter)
 {
     QVector<QPointF> out;
     if (buf.isEmpty() || toTs < fromTs)
@@ -109,6 +172,22 @@ QVector<QPointF> window(const SeriesBuffer &buf,
     if (n <= 0)
         return out;
 
+    // 滤波先于降采样：否则被降采样抽掉的毛刺在后续平滑里已经找不回来了
+    QVector<float> filtered;
+    if (filter.enabled() && n >= 3) {
+        const int kernel = kernelSize(buf.at(lo).ts, buf.at(hi - 1).ts, n, filter);
+        if (kernel >= 3) {
+            filtered.resize(n);
+            for (int i = 0; i < n; ++i)
+                filtered[i] = buf.at(lo + i).value;
+            applyFilter(filtered, kernel, filter.mode);
+        }
+    }
+    auto valueAt = [&](int i) -> double {
+        return filtered.isEmpty() ? double(buf.at(i).value)
+                                  : double(filtered[i - lo]);
+    };
+
     auto xOf = [xOffset, xScale](qint64 ts) {
         return (double(ts) - xOffset) * xScale;
     };
@@ -118,7 +197,7 @@ QVector<QPointF> window(const SeriesBuffer &buf,
         out.reserve(n);
         for (int i = lo; i < hi; ++i) {
             const SeriesBuffer::Sample s = buf.at(i);
-            out.append(QPointF(xOf(s.ts), double(s.value)));
+            out.append(QPointF(xOf(s.ts), valueAt(i)));
         }
         return out;
     }
@@ -129,12 +208,11 @@ QVector<QPointF> window(const SeriesBuffer &buf,
         const double step = double(n) / double(keep);
         out.reserve(keep);
         for (int k = 0; k < keep - 1; ++k) {
-            const int i = lo + int(std::floor(k * step));
-            const SeriesBuffer::Sample s = buf.at(qBound(lo, i, hi - 1));
-            out.append(QPointF(xOf(s.ts), double(s.value)));
+            const int i = qBound(lo, lo + int(std::floor(k * step)), hi - 1);
+            out.append(QPointF(xOf(buf.at(i).ts), valueAt(i)));
         }
         const SeriesBuffer::Sample last = buf.at(hi - 1);
-        out.append(QPointF(xOf(last.ts), double(last.value)));
+        out.append(QPointF(xOf(last.ts), valueAt(hi - 1)));
         return out;
     }
 
@@ -150,22 +228,19 @@ QVector<QPointF> window(const SeriesBuffer &buf,
             continue;
 
         int iMin = s, iMax = s;
-        float vMin = buf.at(s).value;
-        float vMax = vMin;
+        double vMin = valueAt(s);
+        double vMax = vMin;
         for (int i = s + 1; i < e; ++i) {
-            const float v = buf.at(i).value;
+            const double v = valueAt(i);
             if (v < vMin) { vMin = v; iMin = i; }
             if (v > vMax) { vMax = v; iMax = i; }
         }
         // 先来的先输出，保证 x 单调不减（QLineSeries 要求按 x 递增）
         const int iFirst = qMin(iMin, iMax);
         const int iLast  = qMax(iMin, iMax);
-        const SeriesBuffer::Sample a = buf.at(iFirst);
-        out.append(QPointF(xOf(a.ts), double(a.value)));
-        if (iLast != iFirst) {
-            const SeriesBuffer::Sample c = buf.at(iLast);
-            out.append(QPointF(xOf(c.ts), double(c.value)));
-        }
+        out.append(QPointF(xOf(buf.at(iFirst).ts), valueAt(iFirst)));
+        if (iLast != iFirst)
+            out.append(QPointF(xOf(buf.at(iLast).ts), valueAt(iLast)));
     }
     return out;
 }

@@ -41,6 +41,7 @@
 | **连接状态胶囊** | 右上角圆点 + 文字实时反映连接状态（绿点=已连接），按钮同步变红显示「关闭串口」 |
 | **实时数值** | 大号等宽数字显示每帧光照值（12 位 ADC，0~4095，四位定宽零填充，位数变化时不抖动），约 5 帧/秒 |
 | **滚动波形** | 采样只进环形缓冲，图表按固定 30Hz 取快照 + 桶内极值降采样后 `replace()`；横轴窗口固定 300 点（示波器手感），纵轴 0~4095。见[「把 QtCharts 移出关键路径」](#波形渲染把-qtcharts-移出关键路径) |
+| **滤波（可选）** | 顶部「滤波」下拉：关 / 滑动平均 10·50 ms / 中值 10·50 ms。在**降采样之前**作用于原始采样点，只改显示，入库与 `SeriesBuffer` 里的原始值不动；OpenGL 那一路保持原始点作对照 |
 | **OpenGL 双路对比** | 并排一个 `QOpenGLWidget` 波形（VAO + VBO + GLSL），同一份数据、各自卡片脚注显示 fps 与单帧耗时；「压测」按钮三档调节数据率 |
 | **查询一次** | 向上位机发一个字节，STM32 收到任意字节立即补发一帧 → 立刻刷新查询值并写入数据库 |
 | **按需入库** | SQLite 单文件 `ao_data.db`，**只有点「查询一次」的那一帧才入库**，200 ms 自动帧不落库，避免刷屏 |
@@ -115,7 +116,7 @@
 采样/接收 ──► SeriesBuffer::push()   O(1)、零分配、满了覆盖最老
                      │
                      ▼（30Hz 定时器，可用 AO_DRAW_FPS 改）
-             时间窗裁剪 → 桶内极值降采样 → QLineSeries::replace(一次)
+             时间窗裁剪 → 滤波（可选）→ 桶内极值降采样 → QLineSeries::replace(一次)
                      │
                      ▼
             数据库：攒 500ms → 单事务 execBatch
@@ -126,6 +127,7 @@
 | 采样 | `seriesbuffer.h/.cpp` | 定容环形缓冲（2 的幂容量 + 位与取模），`push` 只写一个槽，满则覆盖并累加 `dropped` |
 | 重绘 | `MainWindow::redrawCharts()` | 单一定时器（默认 33 ms ≈ 30 fps），按数据源分派单通道 / MQTT 多设备 / UDP 8 通道 |
 | 降采样 | `Decimate::window()` | 点数超过预算时按桶取**最小值和最大值**（示波器常用），尖峰不会被抽掉；`Stride` 模式用于"要看真实采样点"的场景 |
+| 滤波 | `Decimate::applyFilter()` | 滑动平均 / 中值，**先于降采样**做；窗口按时间（ms）给，内部按采样间隔换算点数 |
 | 入库 | `flushMultiDb()` | 逐帧 `prepare()+exec()` → 攒批 + 一个事务 + `execBatch()` |
 | 视图 | `QChartView` | `DontSavePainterState \| DontAdjustForAntialiasing`，省掉每次重绘的 painter 状态往返 |
 
@@ -140,11 +142,57 @@
 void TestSeriesBuffer::minMaxKeepsSpike()   // 10000 点里只有 1 个尖峰，降采样后必须还在
 void TestSeriesBuffer::minMaxRespectsBudgetAndStaysSorted()  // 点数 ≤ 预算、x 单调不减
 void TestSeriesBuffer::pushIsConstantTime() // 10 万点入队，防 O(n) 退化回归
+void TestSeriesBuffer::filterBeforeDecimateRemovesSpikeFromPlot() // 顺序不能反：先滤波则尖峰进不了图
+void TestSeriesBuffer::medianKeepsStepEdge()  // 中值不能把阶跃抹成斜坡
+void TestSeriesBuffer::filterOnLargeWindowStaysFast()  // 30 万点：MA 2ms / 中值 17ms（Release）
 ```
 
 ![压测高档：采样 25k/s，图表仍 30fps](docs/stress-high.png)
 
 > 脚注里 `采样 25048.2/s　绘制 300 点　30.8 fps　送图 1.35 ms` 就是解耦后的状态：采样率是采样率，绘制是绘制，两个数字不再互相绑架。
+
+### 滤波：先平滑，再降采样
+
+降采样只是"少画点"，噪声还在；要看趋势就得滤波。顺序不能反：
+
+```
+原始点 → 滤波（可选）→ 桶内极值降采样 → 屏幕
+```
+
+先降采样再平滑有两个问题：被抽掉的毛刺再也回不来（MinMax 特意保尖峰，结果又被抹平），而且桶内只有两个点，平滑窗口会跨桶取值，时间轴会被拉歪。
+
+两种模式的分工：
+
+| 模式 | 适合 | 副作用 | 成本（30 万点，Release） |
+|---|---|---|---|
+| 滑动平均 | 随机噪声、读数抖动 | 阶跃边沿被抹圆，孤立毛刺会摊到邻域 | 2 ms（滑动和，O(n) 不是 O(n·k)） |
+| 中值 | 孤立毛刺、ADC 偶发跳点 | 窗口越大越"钝"，细节丢失 | 17 ms（窗口夹在 31 点） |
+
+滑动平均用**滑动和**实现：进一个点加、出一个点减，每帧只跟点数成正比，与窗口长度无关。两端窗口被缓冲边界截断时按**实际点数**归一化，不补零——补零会让曲线首尾往下掉一截，看起来像信号真的变了。
+
+中值对每个点都要取窗口内的第 k 大，成本与窗口长度成正比，所以窗口夹在 31 点：再大只是慢，去毛刺效果不再增强（`kernelSize()` 里限的）。
+
+**窗口按时间给，不按点数给。** 界面上是 `滑动平均 10 ms`，内部按窗口内的平均采样间隔换算成点数：
+
+```cpp
+// seriesbuffer.cpp：25 kHz 与 25 Hz 用同一个参数，时间常数一致
+const double step = (lastTs - firstTs) / double(count - 1);
+int k = qRound(windowMs / step);      // 10 ms / 0.04 ms = 250 → 251 点
+```
+
+单通道的 ts 是采样序号（间隔 1），`windowMs` 就自然退化成"点数"，同一个 API 两种语义都成立。
+
+**只影响显示。** 滤波发生在 `redrawCharts()` 里，`SeriesBuffer` 和 SQLite 里仍是原始值；OpenGL 卡片走环形 VBO 原始点、不参与滤波，开着滤波时它的徽标会变成「GPU 着色器 · 原始点」，避免并排对比时被当成两条曲线对不上。
+
+![同一套压测数据：关滤波 vs 滑动平均 50 ms](docs/filter-compare.png)
+
+> 上：`滤波：关`，原始采样点里的高频纹波清晰可见；下：`滑动平均 50 ms`，同一路信号只剩趋势（送图耗时仍是 1 ms 量级）。OpenGL 卡片不参与滤波，徽标会变成「GPU 着色器 · 原始点」，两条路径的定位差异一眼能看出来。
+
+脚本化复现/截图用环境变量，它走的是下拉框的同一个信号链路，界面状态不会和数据不一致：
+
+```bash
+AO_FILTER=median:10 ./AoMonitor.exe     # ma:10 | ma:50 | median:10 | median:50
+```
 
 ### OpenGL 那条路（对照用，仍是 60Hz 固定节拍）
 
