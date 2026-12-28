@@ -3,16 +3,17 @@
 基于 **Qt 6 / Widgets** 的桌面采集上位机，配套 STM32F103C8T6 光敏采集节点：实时显示 ADC 光照值、绘制滚动波形、按需存库、导出 CSV。
 界面为深色仪表盘风格（QSS 主题化）。波形有两条渲染路径：**QtCharts（缓冲 + 降采样 + 30Hz 重绘）** 与 **OpenGL + GLSL 着色器（环形 VBO + 60Hz）**，并排跑同一份数据做性能对比。
 
-**六种数据源**共用一套解析/显示/入库管线：
+**七种数据源**共用一套解析/显示/入库管线：
 
 | # | 数据源 | 链路 | 说明 |
 |---|---|---|---|
 | 1 | 串口 | `QSerialPort`，9600-8-N-1 | 直连 CH340 + STM32 |
-| 2 | TCP | `QTcpSocket`，可填主机/端口 | 对接 AOSimulator，或任意按 RTU 帧推流的服务端 |
+| 2 | TCP | `QTcpSocket`，可填主机/端口 | 单连接点对点，对接 AOSimulator 或任意按 RTU 帧推流的服务端 |
 | 3 | IoT 上报 · Modbus | 串口 RTU / TCP·RTU / TCP·MBAP 三选一 | 主动轮询从站（本仓库固件就是 Modbus 从站） |
 | 4 | IoT 上报 · MQTT | 订阅 `ao/#` | 多设备按 device 分线，网关卡片兼做发布端 |
 | 5 | UDP 多通道 | 8 通道二进制 SEQ 帧 | 一包多帧按 ch 分流：序号校验 + 8 路 SPSC + 线程池 |
 | 6 | UDP 多端口 | 10 端口（9001-9010）各 1 通道 | 端口即通道号：每端口独立 socket/序号流，同样 SPSC + 线程池，只画波形 |
+| 7 | TCP网关(epoll) | 连 Linux `ao-gateway` 的 REST/SSE（HTTP 8080） | 几十台设备长连接汇聚到网关，上位机只消费 SSE，按 `device_id` 分线 |
 
 下位机固件代码见同级仓库 `STM32-LightSensor`（江协科技 9-2 工程改造：光敏 DO 控蜂鸣器 + AO 上 OLED + **Modbus RTU 从站**）。
 
@@ -49,11 +50,12 @@
 | **导出 CSV** | 全表导出，UTF-8 + BOM，Excel 打开中文不乱码 |
 | **清空数据** | 二次确认后 `DELETE FROM light_log` |
 | **深色主题** | 全部观感集中在 `theme.qss`（卡片/圆角/字号/按钮层级）+ Fusion 深色调色板，改配色只需动一个文件 |
-| **数据源切换** | 顶部「数据源」下拉 6 项，显示区只留对应卡片（单通道波形 / Modbus 卡 / MQTT 多线 / UDP 8 通道表 / UDP 10 端口波形），切源自动停掉上一条链路的轮询，避免两条链路抢同一个 socket |
+| **数据源切换** | 顶部「数据源」下拉 7 项，显示区只留对应卡片（单通道波形 / Modbus 卡 / MQTT 多线 / UDP 8 通道表 / UDP 10 端口波形 / 采集网关多线），切源自动停掉上一条链路的轮询，避免两条链路抢同一个 socket |
 | **Modbus RTU 主站** | 链路三选一（串口 RTU / TCP·RTU / TCP·MBAP），从站地址、寄存器、周期、超时、重发次数可调；默认 **周期 200 ms、超时 100 ms**，端口随链路联动 RTU **9502** / MBAP **9503** |
 | **MQTT 订阅** | 手写 MQTT 3.1.1 客户端（QoS1 + 离线缓存 + 遗嘱），订阅 `ao/#` 后按 `device` 分线画多条曲线，自动跳过 `ao/gateway/*` 自身回声 |
 | **UDP 多通道** | 8 通道 23 字节 SEQ 二进制帧：Magic + 序号 + 时间戳 + 通道 + 值 + CRC16；滑动窗口查丢包/乱序/重复，SPSC 无锁队列分流、线程池并行加工，按报文 ts 对齐 |
 | **UDP 多端口** | 从起始端口起连续绑 N 个端口（默认 10 → 9001~9010），**一个端口一路数据**：每端口独立切帧缓冲与序号流，端口号即通道号；只画波形不摆统计表，10 路共用一条 12 s 时基 |
+| **TCP 采集网关** | 对接 Linux `ao-gateway`（epoll ET + 每设备环形队列 + 固定线程池 + SQLite WAL 按天分库）：SSE 消费实时帧按 `device_id` 分线，1 s 轮询 `/api/status` 显示在线数 / 累计帧 / 入库行数 / 队列水位 / 背压落盘与回放 |
 
 ---
 
@@ -556,6 +558,47 @@ MBAP 响应喂 RTU 解析器；超时首帧/收到响应取消/重发耗尽/abor
 
 ---
 
+## TCP 采集网关（Linux epoll 四层架构）
+
+前六种数据源都是「上位机自己连设备」，一台设备一条链路，几十台就得上几十个 socket + 线程。Windows 没有 `epoll`，所以把「多设备长连接接入」拆成独立 Linux 服务 `ao-gateway`（源码在本仓库 `server/`，详见 `server/README.md`），AOMonitor 只消费它的 REST + SSE。
+
+![网关联调](docs/gateway-live.png)
+
+| 层 | 干什么 | 关键实现 |
+|---|---|---|
+| 1 连接管理 | 单线程 `epoll` ET 事件循环，几十~几百台设备长连接 | `accept4(SOCK_NONBLOCK)` + `recv()` 到 `EAGAIN`；每连接一个 `Framer` 切 27B 定长帧，magic 重同步 + CRC16 |
+| 2 接收缓冲 | 按 `device_id` 分发到预分配槽位，接收线程只解包打时标 | `DeviceTable[512]`，每槽 `BoundedRing(4096)`，满则丢旧计数，绝不阻塞采集线程 |
+| 3 处理 | 固定线程池按 `slot_index % workers` 分片 | 每设备只被一个 worker 碰，告警阈值判定零共享；私有 pending + 本地 spill 文件背压 |
+| 4 对上 | 独立线程 HTTP：`/api/status` 走原子缓存，`/api/history` 按天分库查 | `/api/stream` SSE 推实时帧；`/api/alerts`、`/api/config`、内置 `/` Canvas 页 |
+
+落库侧：SQLite WAL + `synchronous=NORMAL`，单写线程预编译 `INSERT`，`BEGIN IMMEDIATE … COMMIT` 每事务 800 条；表 `samples` 主键 `(device_id, ts, seq)` `WITHOUT ROWID`，按 UTC 天 `ATTACH` 成 `ao_YYYYMMDD.db`。
+
+AOMonitor 这边（`gatewayclient.h/.cpp`）只有一个 `QNetworkAccessManager`：
+- `/api/stream` 长连接，增量按行解析 `data: {d,t,v,s,a}` → `sample()` → 进 `QMap<int, SeriesBuffer>`（按 `device_id` 分线，`QMap` 保图例序）→ 绘图照旧交给 30Hz 定时器，SSE 抖动不影响刷新率；
+- `/api/status` 1 s 一次，更新卡片底部状态行（在线数 / 帧 / 入库 / 批次 / 队列 / 背压落盘 / 回放 / 坏帧）；
+- SSE 断了 2 s 自动重连；主动「断开网关」不重连。
+
+```bash
+# VM/服务器起网关（Ubuntu：sudo apt install libsqlite3-dev）
+cd server && cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
+./build/ao-gateway --tcp-port 9100 --http-port 8080 --data-dir ./data --workers 4 --batch 800
+
+# 压测：40 设备 × 100Hz；再叠 60 设备 × 500Hz（实测 ~30k 帧/秒，零丢数）
+./build/ao-stress --devices 40 --rate 100 --duration 10 --port 9100 --base-id 1
+./build/ao-stress --devices 60 --rate 500 --duration 20 --port 9100 --base-id 100
+
+# 上位机：数据源选「TCP网关(epoll)」填地址端口；或脚本化直接连
+AO_GW_URL=192.168.5.50:8080 ./AoMonitor.exe
+```
+
+两个真坑（都修了，截图验证过）：
+1. **`QChart` 不会给后加的 `QLineSeries` 自动挂坐标轴**。`/api/stream` 按需创建曲线，`addSeries()` 之后必须 `attachAxis(x)` + `attachAxis(y)`，否则图例有名字、画面一条线都没有。
+2. **SSE 是单消费者**（网关侧 `liveStream()` 共享环形队列，谁 pop 谁拿走）。GUI 和浏览器同时看实时流时只有一方能收到样本，`/api/status` 不受影响；要多路广播得在网关侧改成每连接一份缓冲。
+
+`tests/test_gatewayclient.cpp` 2 个用例（`QTcpServer` 假 HTTP/SSE 服务环回）：分两包到达的 SSE 增量解析 3 条样本 + alert 标志 + `/api/status` JSON 触发 `statusUpdated`；主动断开不发重连。
+
+---
+
 ## 依赖
 
 | 项 | 版本 / 说明 |
@@ -657,7 +700,7 @@ sudo usermod -aG dialout $USER
 AOMonitor/
 ├── CMakeLists.txt          # Qt6 + SerialPort + Charts + Sql + Network + OpenGL，AUTORCC 打包主题
 ├── main.cpp                # QApplication + applyTheme()（Fusion + 深色 QPalette + theme.qss）
-├── mainwindow.h/.cpp       # 业务主体：六种数据源、卡片联动、图表深色化、数据库、导出
+├── mainwindow.h/.cpp       # 业务主体：七种数据源、卡片联动、图表深色化、数据库、导出
 ├── mainwindow.ui           # 卡片式布局（QScrollArea 包住 mainLayout，防控件互相覆盖）
 ├── theme.qss / theme.qrc   # 界面主题（卡片、圆角、字号、按钮主次、状态胶囊），编译进 :/theme.qss
 ├── waveformglwidget.h/.cpp # QOpenGLWidget 波形：VAO + 环形 VBO + GLSL 330 + 网格 + 60Hz 重绘
@@ -671,7 +714,9 @@ AOMonitor/
 ├── udppipeline.h/.cpp      # RX 线程 → 8 SPSC → 线程池加工 → 主线程时基对齐
 ├── udpportpipeline.h/.cpp  # 多端口版：N 个 socket（每端口一份序号流）→ N 条 SPSC → N worker
 ├── tcpclient.h/.cpp        # TCP 数据源：连接管理 + 吐字节，不碰 UI，可环回单测
-├── tests/                  # 8 个测试目标：帧解析/TCP/MQTT/Modbus/UDP 多通道/多端口/缓冲
+├── gatewayclient.h/.cpp    # 采集网关客户端：SSE 增量解析 + /api/status 轮询 + 断线重连
+├── server/                 # Linux 采集网关 ao-gateway（epoll ET/线程池/WAL/分库/REST/SSE）
+├── tests/                  # 9 个测试目标：帧解析/TCP/MQTT/Modbus/UDP 多通道/多端口/缓冲/网关
 ├── AoMonitor_zh_CN.ts      # 中文翻译源
 ├── dist/                   # windeployqt 打包产物（免安装即用）
 └── README.md
@@ -696,7 +741,8 @@ AOMonitor/
 - [x] MQTT 3.1.1 客户端（QoS1 + 离线缓存 + 遗嘱，兼做订阅数据源）
 - [x] UDP 8 通道并发采集（SEQ 二进制帧 + SPSC 无锁队列 + 线程池 + 时基对齐）
 - [x] UDP 多端口采集（每端口 1 通道，默认 9001-9010，端口独立序号流 + 多路波形）
-- [x] 六种数据源切换与显示区联动
+- [x] Linux epoll 采集网关（四层架构 + REST/SSE + WAL 按天分库 + 背压回放）与上位机接入
+- [x] 七种数据源切换与显示区联动
 - [ ] 波形支持暂停 / 缩放 / 多曲线
 - [ ] 按时间段查询历史数据并回放
 - [ ] 采集参数可配置（上报周期、量程标定）

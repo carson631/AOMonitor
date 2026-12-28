@@ -48,6 +48,7 @@ static inline bool mbLinkIsTcp(const QComboBox *c)
 #include <QBoxLayout>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QJsonArray>
 
 #include <cstdio>
 
@@ -63,6 +64,7 @@ MainWindow::MainWindow(QWidget *parent)
     , m_portPipe(new UdpPortPipeline(this)) // UDP 多端口管线：每端口一个 socket/队列/worker
     , m_udp(new UdpReceiver(this))      // 旧单线程接收器（保留兼容）
     , m_mc(new MultiChannelProcessor(this)) // 旧 8 通道加工（保留兼容）
+    , m_gw(new GatewayClient(this))     // Linux epoll 网关：REST 状态 + SSE 实时流
 {
     ui->setupUi(this);
 
@@ -258,6 +260,23 @@ MainWindow::MainWindow(QWidget *parent)
     // UDP 多端口采集卡片（每端口 1 通道，只画波形不显示统计表）
     initMultiPortCard();
 
+    // TCP 采集网关卡片（Linux epoll 服务，按 device_id 分线）
+    initGatewayCard();
+    connect(m_gw, &GatewayClient::sample, this, &MainWindow::onGatewaySample);
+    connect(m_gw, &GatewayClient::statusUpdated, this, &MainWindow::onGatewayStatus);
+    connect(m_gw, &GatewayClient::disconnected, this, &MainWindow::onGatewayDisconnected);
+    connect(m_gw, &GatewayClient::errorOccurred, this, &MainWindow::onGatewayError);
+    const QString gwUrl = qEnvironmentVariable("AO_GW_URL");
+    if (!gwUrl.isEmpty()) {
+        const QStringList parts = gwUrl.split(':');
+        if (parts.size() == 2) {
+            m_gwHost->setText(parts.at(0));
+            m_gwPort->setValue(parts.at(1).toInt());
+        }
+        ui->sourceBox->setCurrentIndex(6);
+        on_gwButton_clicked();
+    }
+
     // 三张卡片都是构造期后建的，上面 setSourceUi(0) 执行时它们还不存在，
     // 这里卡片齐了再按当前数据源摆一次显示区（默认只留单通道波形）
     applySourceDisplay(m_sourceIndex);
@@ -384,6 +403,8 @@ MainWindow::~MainWindow()
         m_pipe->stop();
     if (m_portPipe && m_portPipe->isRunning())
         m_portPipe->stop();
+    if (m_gw)
+        m_gw->disconnectFromHost();
 
     flushMultiDb();     // 退出前把没落盘的数据补交，别丢最后半秒
     flushPortDb();      // 必须在 delete ui 之前：入库失败要往状态栏写提示
@@ -679,13 +700,15 @@ void MainWindow::initSourceExtras()
 // 0串口 / 1TCP / 2MQTT / 3Modbus → 单通道波形(chart+GL)+数值卡
 // 4UDP多通道 → 多通道卡片(8曲线+统计表)，单通道波形隐藏
 // 5UDP多端口 → 多端口卡片(N 端口各一条曲线，无统计表)，单通道波形隐藏
+// 6TCP网关   → 网关卡片(按 device_id 分线)，单通道波形隐藏
 void MainWindow::applySourceDisplay(int index)
 {
     const bool isMqtt   = (index == 2);
     const bool isModbus = (index == 3);
     const bool isMc     = (index == 4);
     const bool isMp     = (index == 5);
-    const bool showSingle = !isMc && !isMp;  // 多通道/多端口源不看单通道波形
+    const bool isGw     = (index == 6);
+    const bool showSingle = !isMc && !isMp && !isGw;
 
     if (m_mqttCard)
         m_mqttCard->setVisible(isMqtt);
@@ -695,6 +718,8 @@ void MainWindow::applySourceDisplay(int index)
         m_mcCard->setVisible(isMc);
     if (m_mpCard)
         m_mpCard->setVisible(isMp);
+    if (m_gwCard)
+        m_gwCard->setVisible(isGw);
     ui->dataCard->setVisible(showSingle);
 
     // chartSplitLayout 是布局，不能 setVisible；逐个隐藏其中的 widget
@@ -737,11 +762,11 @@ void MainWindow::setSourceUi(int index)
     if (m_tcpFramer)
         m_tcpFramer->reset();
 
-    // index: 0=串口 1=TCP 2=MQTT 3=Modbus 4=UDP多通道 5=UDP多端口
+    // index: 0=串口 1=TCP 2=MQTT 3=Modbus 4=UDP多通道 5=UDP多端口 6=TCP网关
     // 串口/TCP 是物理链路；Modbus 的链路(串口/TCP+地址端口)在 Modbus 卡片里选，
     // 因此 Modbus 源只借用设备卡的串口控件组，TCP 端点不在这里显示（卡片内自带）。
     const bool isModbus = (index == 3);
-    const bool isHint   = (index == 2 || index == 3 || index == 4 || index == 5);
+    const bool isHint   = (index == 2 || index == 3 || index == 4 || index == 5 || index == 6);
     const bool useSerial = (index == 0) ||
                            (isModbus && !mbLinkIsTcp(m_modbusMode));
     const bool useTcp    = (index == 1);
@@ -771,7 +796,9 @@ void MainWindow::setSourceUi(int index)
                     ? QStringLiteral("链路/主机/端口 → 下方 Modbus 卡片")
                 : index == 4
                     ? QStringLiteral("UDP 源：在下方「多通道光敏采集·UDP」卡片点【启动采集】")
-                    : QStringLiteral("UDP 多端口源：在下方「多端口光敏采集·UDP」卡片点【启动采集】"));
+                    : index == 5
+                        ? QStringLiteral("UDP 多端口源：在下方「多端口光敏采集·UDP」卡片点【启动采集】")
+                        : QStringLiteral("TCP 网关源：在下方「采集网关 · epoll / REST」卡片填地址并连接"));
         }
     }
 
@@ -802,6 +829,7 @@ void MainWindow::setSourceUi(int index)
         setConnectionUi(false, index == 2 ? QStringLiteral("MQTT 未连接")
                          : index == 4 ? QStringLiteral("UDP 未启动")
                          : index == 5 ? QStringLiteral("UDP 多端口 未启动")
+                         : index == 6 ? QStringLiteral("TCP 网关 未连接")
                          : tcpInUse ? QStringLiteral("TCP 未连接")
                                     : QStringLiteral("串口未连接"));
     }
@@ -1943,6 +1971,174 @@ void MainWindow::initMultiPortCard()
     updatePortLabel();
 }
 
+// ---------- TCP 采集网关（Linux epoll 服务：REST + SSE，按 device_id 分线）----------
+
+void MainWindow::initGatewayCard()
+{
+    m_gwCard = new QGroupBox(QStringLiteral("采集网关 · epoll / REST（几十台设备长连接）"), this);
+
+    auto *ctrl = new QHBoxLayout();
+    ctrl->setSpacing(6);
+    ctrl->addWidget(new QLabel(QStringLiteral("网关地址"), m_gwCard));
+    m_gwHost = new QLineEdit(QStringLiteral("192.168.5.50"), m_gwCard);
+    m_gwHost->setObjectName(QStringLiteral("gwHost"));
+    m_gwHost->setFixedWidth(150);
+    m_gwHost->setToolTip(QStringLiteral("跑 ao-gateway 的 Linux 主机 IP"));
+    ctrl->addWidget(m_gwHost);
+
+    ctrl->addWidget(new QLabel(QStringLiteral("HTTP 端口"), m_gwCard));
+    m_gwPort = new QSpinBox(m_gwCard);
+    m_gwPort->setObjectName(QStringLiteral("gwPort"));
+    m_gwPort->setRange(1, 65535);
+    m_gwPort->setValue(8080);
+    ctrl->addWidget(m_gwPort);
+
+    m_gwButton = new QPushButton(QStringLiteral("连接网关"), m_gwCard);
+    m_gwButton->setObjectName(QStringLiteral("gwButton"));
+    connect(m_gwButton, &QPushButton::clicked, this, &MainWindow::on_gwButton_clicked);
+    ctrl->addWidget(m_gwButton);
+    ctrl->addStretch(1);
+
+    m_gwChart = new QChart();
+    m_gwChart->legend()->setVisible(true);
+    m_gwChart->legend()->setAlignment(Qt::AlignBottom);
+    m_gwChart->legend()->setLabelColor(QColor(0x7f, 0x92, 0xb4));
+    m_gwChart->legend()->setFont(QFont(QStringLiteral("Consolas"), 8));
+    m_gwChart->setAnimationOptions(QChart::NoAnimation);
+    m_gwChart->setBackgroundVisible(false);
+
+    m_gwAxisX = new QValueAxis(m_gwChart);
+    m_gwAxisX->setRange(0, 12);
+    m_gwAxisX->setTickCount(7);
+    m_gwAxisX->setLabelFormat(QStringLiteral("%.0f s"));
+    m_gwAxisX->setLabelsColor(QColor(0x7f, 0x92, 0xb4));
+    m_gwAxisX->setLabelsFont(QFont(QStringLiteral("Consolas"), 8));
+    m_gwAxisX->setGridLineVisible(false);
+
+    m_gwAxisY = new QValueAxis(m_gwChart);
+    m_gwAxisY->setRange(0, 4095);
+    m_gwAxisY->setLabelFormat(QStringLiteral("%d"));
+    m_gwAxisY->setTitleText(QStringLiteral("AO"));
+    m_gwChart->addAxis(m_gwAxisX, Qt::AlignBottom);
+    m_gwChart->addAxis(m_gwAxisY, Qt::AlignLeft);
+
+    m_gwChartView = new QChartView(m_gwChart, m_gwCard);
+    m_gwChartView->setObjectName(QStringLiteral("gwChart"));
+    m_gwChartView->setRenderHint(QPainter::Antialiasing);
+    m_gwChartView->setOptimizationFlags(QGraphicsView::DontSavePainterState
+                                        | QGraphicsView::DontAdjustForAntialiasing);
+    m_gwChartView->setMinimumHeight(260);
+
+    m_gwStatus = new QLabel(m_gwCard);
+    m_gwStatus->setObjectName(QStringLiteral("gwStatus"));
+    m_gwStatus->setWordWrap(true);
+
+    auto *col = new QVBoxLayout(m_gwCard);
+    col->setSpacing(6);
+    col->addLayout(ctrl);
+    col->addWidget(m_gwChartView, 1);
+    col->addWidget(m_gwStatus);
+    m_gwCard->setToolTip(QStringLiteral(
+        "Linux 侧 ao-gateway：epoll ET + 非阻塞长连接 → 每设备独立环形缓冲 → "
+        "固定线程池 → SQLite WAL 批量事务；/api/status 走缓存，/api/history 按天分库"));
+
+    ui->mainLayout->insertWidget(6, m_gwCard);
+
+    m_gwLabelTimer = new QTimer(this);
+    m_gwLabelTimer->setInterval(1000);
+    connect(m_gwLabelTimer, &QTimer::timeout, this, &MainWindow::updateGatewayLabel);
+    updateGatewayLabel();
+}
+
+void MainWindow::on_gwButton_clicked()
+{
+    if (m_gw->isConnected()) {
+        m_gw->disconnectFromHost();
+        return;
+    }
+    m_gwLastStatus = QJsonObject();
+    m_gw->connectTo(m_gwHost->text(), static_cast<quint16>(m_gwPort->value()));
+    m_gwButton->setText(QStringLiteral("断开网关"));
+    updateGatewayLabel();
+    ui->statusbar->showMessage(QStringLiteral("正在连接采集网关 %1:%2...")
+                                   .arg(m_gwHost->text()).arg(m_gwPort->value()), 3000);
+}
+
+void MainWindow::onGatewaySample(int deviceId, qint64 ts, int val, bool alert)
+{
+    if (!m_gwBuf.contains(deviceId)) {
+        auto *s = new QLineSeries(m_gwChart);
+        s->setName(QStringLiteral("%1").arg(deviceId));
+        s->setColor(QColor::fromHsv((deviceId * 67) % 360, 210, 225));
+        s->setPen(QPen(s->color(), 1.5));
+        m_gwChart->addSeries(s);
+        // QChart 不会给"后加的 series"自动挂坐标轴，必须显式 attach，否则数据进了
+        // 曲线也不画（图例有名字、画面空白就是这件事）
+        s->attachAxis(m_gwAxisX);
+        s->attachAxis(m_gwAxisY);
+        m_gwChart->legend()->setVisible(true);
+        m_gwSeries.insert(deviceId, s);
+        m_gwBuf.insert(deviceId, SeriesBuffer{ 8192 });
+    }
+    const qint64 v = qBound<qint64>(qint64(0), qint64(val), qint64(4095));
+    m_gwBuf[deviceId].push(ts, static_cast<float>(v));
+    m_samplesIn += 1;
+    m_samplesTotal += 1;
+    m_gwDirty = true;
+    Q_UNUSED(alert);      // 告警详情在网关 /api/alerts 里，这里只画波形
+}
+
+void MainWindow::onGatewayStatus(const QJsonObject &obj)
+{
+    m_gwLastStatus = obj;
+    m_gwLabelTimer->start();
+    if (m_sourceIndex == 6)
+        setConnectionUi(true, QStringLiteral("网关 在线%1/共%2")
+                                  .arg(obj.value(QStringLiteral("connections")).toInt())
+                                  .arg(obj.value(QStringLiteral("devices")).toArray().size()));
+    updateGatewayLabel();
+}
+
+void MainWindow::onGatewayDisconnected()
+{
+    m_gwButton->setText(QStringLiteral("连接网关"));
+    m_gwLabelTimer->stop();
+    if (m_sourceIndex == 6)
+        setConnectionUi(false, QStringLiteral("TCP 网关 未连接"));
+    updateGatewayLabel();
+}
+
+void MainWindow::onGatewayError(const QString &why)
+{
+    ui->statusbar->showMessage(QStringLiteral("网关连接异常：%1").arg(why), 4000);
+}
+
+void MainWindow::updateGatewayLabel()
+{
+    if (!m_gwStatus) return;
+    if (!m_gw->isConnected()) {
+        m_gwStatus->setText(QStringLiteral("未连接 · 下位机用 27B 帧连网关 TCP:9100，"
+                                           "上位机连 REST/SSE :8080"));
+        return;
+    }
+    const QJsonObject db = m_gwLastStatus.value(QStringLiteral("db")).toObject();
+    const QJsonObject pend = m_gwLastStatus.value(QStringLiteral("pending")).toObject();
+    m_gwStatus->setText(QStringLiteral(
+        "在线 %1/共 %2 台 · 帧 %3 · 处理 %4 · 入库 %5（%6 批） · 队列 工作%7/入库%8 · "
+        "背压落盘 %9 · 回放 %10 · 坏帧 %11")
+        .arg(m_gwLastStatus.value(QStringLiteral("connections")).toInt())
+        .arg(m_gwLastStatus.value(QStringLiteral("devices")).toArray().size())
+        .arg(m_gwLastStatus.value(QStringLiteral("frames")).toVariant().toLongLong())
+        .arg(m_gwLastStatus.value(QStringLiteral("processed")).toVariant().toLongLong())
+        .arg(db.value(QStringLiteral("rows")).toVariant().toLongLong())
+        .arg(db.value(QStringLiteral("batches")).toVariant().toLongLong())
+        .arg(pend.value(QStringLiteral("worker")).toVariant().toLongLong())
+        .arg(pend.value(QStringLiteral("db")).toVariant().toLongLong())
+        .arg(db.value(QStringLiteral("spill_records")).toVariant().toLongLong())
+        .arg(db.value(QStringLiteral("spill_replays")).toVariant().toLongLong())
+        .arg(m_gwLastStatus.value(QStringLiteral("bad_frames")).toVariant().toLongLong()));
+}
+
 void MainWindow::rebuildPortSeries(int portCount, quint16 basePort)
 {
     if (!m_mpChart)
@@ -2299,6 +2495,8 @@ void MainWindow::applyFilterSetting(int index)
     for (int i = 0; i < m_mpDirty.size(); ++i)
         m_mpDirty[i] = true;
     m_mpDrawnOrigin = -1;
+    m_gwDirty = true;
+    m_gwDrawnOrigin = -1;
 
     // OpenGL 那块是环形 VBO 直接上传原始点、不做滤波（它本来就是"原始信号"对照），
     // 开着滤波时把徽标写明，免得上面对比时被当成 bug
@@ -2313,7 +2511,9 @@ int MainWindow::plotBudget(int fallback) const
 {
     // 一个点对一到两个像素就够了，画超过像素数没有意义（屏幕上根本分不出来）
     const QWidget *v = nullptr;
-    if (m_sourceIndex == 5 && m_mpChartView)
+    if (m_sourceIndex == 6 && m_gwChartView)
+        v = m_gwChartView->viewport();
+    else if (m_sourceIndex == 5 && m_mpChartView)
         v = m_mpChartView->viewport();
     else if (m_sourceIndex == 4 && m_mcChartView)
         v = m_mcChartView->viewport();
@@ -2335,6 +2535,7 @@ void MainWindow::redrawCharts()
     case 2:  drawn = redrawMqtt();   break;   // MQTT：多设备分线
     case 4:  drawn = redrawMulti();  break;   // UDP：8 通道
     case 5:  drawn = redrawPorts();  break;   // UDP：多端口（每端口 1 通道）
+    case 6:  drawn = redrawGateway();break;   // TCP 网关：按 device_id 分线
     default: drawn = redrawSingle(); break;   // 串口 / TCP / Modbus
     }
 
@@ -2489,6 +2690,36 @@ int MainWindow::redrawPorts()
     m_mpDrawnOrigin = origin;
     if (m_mpAxisX && !qFuzzyCompare(m_mpAxisX->max() + 1.0, 13.0))
         m_mpAxisX->setRange(0.0, 12.0);
+    return drawn;
+}
+
+int MainWindow::redrawGateway()
+{
+    if (!m_gwDirty && m_gwBuf.isEmpty())
+        return 0;
+    qint64 newest = 0;
+    for (auto it = m_gwBuf.constBegin(); it != m_gwBuf.constEnd(); ++it)
+        newest = qMax(newest, it.value().lastTs());
+    if (newest <= 0)
+        return 0;
+
+    const qint64 kWin = 12000;
+    const int perLine = qMax(120, plotBudget(400) / qMax(1, m_gwBuf.size()));
+    const qint64 origin = newest - kWin;
+    int drawn = 0;
+    for (auto it = m_gwBuf.constBegin(); it != m_gwBuf.constEnd(); ++it) {
+        QLineSeries *s = m_gwSeries.value(it.key(), nullptr);
+        if (!s) continue;
+        const QVector<QPointF> pts = Decimate::window(it.value(), origin, newest, perLine,
+                                                      Decimate::Mode::MinMax,
+                                                      double(origin), 0.001, m_filter);
+        s->replace(pts);
+        drawn += pts.size();
+    }
+    m_gwDirty = false;
+    m_gwDrawnOrigin = origin;
+    if (m_gwAxisX && !qFuzzyCompare(m_gwAxisX->max() + 1.0, 13.0))
+        m_gwAxisX->setRange(0.0, 12.0);
     return drawn;
 }
 

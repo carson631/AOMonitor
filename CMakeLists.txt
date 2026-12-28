@@ -21,6 +21,8 @@ qt_add_executable(AoMonitor
     modbusrtu.h
     tcpclient.cpp
     tcpclient.h
+    gatewayclient.cpp
+    gatewayclient.h
     mqttclient.cpp
     mqttclient.h
     multichannel.cpp
@@ -216,11 +218,23 @@ target_include_directories(aomonitor_udpports_tests PRIVATE ${CMAKE_CURRENT_SOUR
 aomonitor_deploy_qt(aomonitor_udpports_tests)
 add_test(NAME aomonitor_udpports_tests COMMAND aomonitor_udpports_tests)
 
-# 两个测试都用 offscreen 平台跑（无需显示器）。注意 windeployqt 部署后，
+# Linux epoll 网关客户端测试：假 HTTP 服务用 QTcpServer 真实环回，
+# 验证 SSE 增量行解析、alert 标志、/api/status 缓存轮询与主动断连不重连。
+qt_add_executable(aomonitor_gatewayclient_tests
+    tests/test_gatewayclient.cpp
+    gatewayclient.cpp
+    gatewayclient.h
+)
+target_link_libraries(aomonitor_gatewayclient_tests PRIVATE Qt6::Core Qt6::Test Qt6::Network)
+target_include_directories(aomonitor_gatewayclient_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+aomonitor_deploy_qt(aomonitor_gatewayclient_tests)
+add_test(NAME aomonitor_gatewayclient_tests COMMAND aomonitor_gatewayclient_tests)
+
+# 所有测试都用 offscreen 平台跑（无需显示器）。注意 windeployqt 部署后，
 # app 目录的 platforms\ 搜索优先级最高，里面只有 qwindows.dll，
 # 不补 QT_PLUGIN_PATH 就会找不到 qoffscreen.dll 直接 fail-fast。
 if(WIN32 AND _qt_plugin_dir)
-    set_tests_properties(aomonitor_tests aomonitor_tcp_tests aomonitor_modbus_tests aomonitor_mqtt_tests aomonitor_multichannel_tests aomonitor_seqpipeline_tests aomonitor_seriesbuffer_tests aomonitor_udpports_tests PROPERTIES
+    set_tests_properties(aomonitor_tests aomonitor_tcp_tests aomonitor_modbus_tests aomonitor_mqtt_tests aomonitor_multichannel_tests aomonitor_seqpipeline_tests aomonitor_seriesbuffer_tests aomonitor_udpports_tests aomonitor_gatewayclient_tests PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_PLUGIN_PATH=${_qt_plugin_dir}")
 endif()
 

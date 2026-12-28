@@ -219,6 +219,11 @@
           <string>UDP多端口</string>
          </property>
         </item>
+        <item>
+         <property name="text">
+          <string>TCP网关(epoll)</string>
+         </property>
+        </item>
        </widget>
       </item>
       <item>

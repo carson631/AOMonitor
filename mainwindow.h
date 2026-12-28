@@ -10,6 +10,7 @@
 #include <QtCharts/QLineSeries>
 #include <QtCharts/QValueAxis>
 
+#include "gatewayclient.h"
 #include "modbusrtu.h"
 #include "multichannel.h"
 #include "seriesbuffer.h"
@@ -83,6 +84,12 @@ private slots:
     void onPortStopped();
     void on_exportPortButton_clicked();                // 导出多端口数据为 CSV
 
+    void on_gwButton_clicked();                        // 连接/断开 TCP 采集网关
+    void onGatewaySample(int deviceId, qint64 ts, int val, bool alert);
+    void onGatewayStatus(const QJsonObject &obj);
+    void onGatewayDisconnected();
+    void onGatewayError(const QString &why);
+
 private:
     void refreshPorts(const QString &preferPort = QString());   // 枚举可用串口，填充 chuankouBox
     void initDatabase();                // 打开 SQLite + 建表（仅启动时一次）
@@ -97,11 +104,12 @@ private:
     int  redrawMqtt();                  // MQTT 多设备
     int  redrawMulti();                 // UDP 8 通道
     int  redrawPorts();                 // UDP 多端口（每端口 1 通道）
+    int  redrawGateway();               // TCP 采集网关（按 device_id 分线）
     int  plotBudget(int fallback) const;// 按绘图区像素宽算"最多画多少点"
     void applyFilterSetting(int index);// 顶部"滤波"下拉 → Decimate::Filter，并触发全量重画
     void flushMultiDb();                // 多通道入库：攒批 + 单事务 + execBatch
     void setConnectionUi(bool connected, const QString &detail);   // 状态胶囊 + 打开按钮联动
-    void setSourceUi(int index);        // 数据源切换：5 项联动（控件组 + 显示区卡片）
+    void setSourceUi(int index);        // 数据源切换：7 项联动（控件组 + 显示区卡片）
     void initSourceExtras();            // 设备卡补充控件：Modbus 链路选择 + 非链路源提示标签
     void applySourceDisplay(int index); // 显示区按数据源只显示对应采集卡片/波形
     void resetMqttSeries();             // 清空 MQTT 设备曲线并恢复单通道 X 轴
@@ -122,6 +130,9 @@ private:
     void insertPortRecord(quint16 port, qint64 value, const MultiChannelProcessor::ChannelStats &st);
     void flushPortDb();                 // 多端口入库：攒批 + 单事务 + execBatch
     void updatePortLabel();             // 刷新多端口状态行
+
+    void initGatewayCard();             // 创建 TCP 采集网关卡片（REST + SSE 实时流）
+    void updateGatewayLabel();          // 刷新网关状态行（从 /api/status 缓存读）
 
     Ui::MainWindow *ui;
     // 数据源切换辅助（设备卡内，代码构建）
@@ -261,5 +272,23 @@ private:
     qint64        m_mpDrawnOrigin = -1;         // 上次绘制的窗口左端
     QTimer       *m_mpLabelTimer  = nullptr;    // 状态行 1s 刷新
     QVector<QVariantList> m_portPending;        // 端口入库攒批
+
+    // ---- TCP 采集网关（Linux epoll 服务：REST + SSE，按 device_id 分线）----
+    GatewayClient *m_gw = nullptr;
+    QGroupBox   *m_gwCard      = nullptr;
+    QLineEdit   *m_gwHost      = nullptr;
+    QSpinBox    *m_gwPort      = nullptr;
+    QPushButton *m_gwButton    = nullptr;
+    QLabel      *m_gwStatus    = nullptr;
+    QChart      *m_gwChart     = nullptr;
+    QChartView  *m_gwChartView = nullptr;
+    QValueAxis  *m_gwAxisX     = nullptr;
+    QValueAxis  *m_gwAxisY     = nullptr;
+    QMap<int, SeriesBuffer>    m_gwBuf;             // device_id → 环形缓冲
+    QMap<int, QLineSeries *>   m_gwSeries;          // device_id → 曲线（QMap 保图例序）
+    bool        m_gwDirty = false;
+    qint64      m_gwDrawnOrigin = -1;
+    QJsonObject m_gwLastStatus;
+    QTimer     *m_gwLabelTimer = nullptr;
 };
 #endif // MAINWINDOW_H
