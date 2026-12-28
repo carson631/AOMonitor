@@ -65,6 +65,8 @@ private:
     };
 
     void run(Worker &w);
+    void consume(Worker &w, std::size_t idx, const aop::Frame &f,
+                 std::uint16_t high, std::uint16_t low, bool alertOn);
 
     DeviceTable &m_devices;
     DbWriter &m_db;

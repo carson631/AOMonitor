@@ -155,6 +155,7 @@ spill_records=195744  spill_replays=4  backpressure_drops=0
 3. **历史表主键必须带 `seq`**：同毫秒同设备两帧时 `(device_id, ts)` 会主键冲突丢数据，改 `(device_id, ts, seq)`。
 4. **查询上界用 `0x7FFFFFFFFFFFFFFF`**：`0xFFFFFFFFFFFFFFFF` 绑到 `sqlite3_int64` 溢出成负数，`ts <= to` 恒假，返回 0 条。
 5. **停机不能把样本塞回队列**：worker 私有 pending 里的残留要 `drainAndCommit()` 直接落库，否则 DB 线程先退就死循环、后退出就丢数。
+5.1 **停机还要抽干设备队列**：`epollSrv.stop()` 先于 worker 退出，队列里最后几帧会被留下（实测 `frames=357201 / processed=357197` 差 4 帧）。`WorkerPool::stop()` 里 join 之后必须把本分片的 `DeviceSlot.queue` 抽干进 `pending` 再落库；修后 SIGTERM 打断 20×50Hz 推流：`frames=4188 processed=4188 rows=4188`。
 6. **`flushBatch()` 不到提交窗口时不能先出队**：先 pop 再判断时间会把样本白白丢掉。
 7. **Release 下 `assert` 全被 `-DNDEBUG` 干掉**：测试统一用 `CHECK()` 宏，别用 `assert`。
 8. **`/api/stream` 的 hello 事件没有 `d/v` 字段**，客户端解析时必须跳过非样本事件。
