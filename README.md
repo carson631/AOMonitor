@@ -575,7 +575,7 @@ MBAP 响应喂 RTU 解析器；超时首帧/收到响应取消/重发耗尽/abor
 
 AOMonitor 这边（`gatewayclient.h/.cpp`）只有一个 `QNetworkAccessManager`：
 - `/api/stream` 长连接，增量按行解析 `data: {d,t,v,s,a}` → `sample()` → 进 `QMap<int, SeriesBuffer>`（按 `device_id` 分线，`QMap` 保图例序）→ 绘图照旧交给 30Hz 定时器，SSE 抖动不影响刷新率；
-- `/api/status` 1 s 一次，更新卡片底部状态行（在线数 / 帧 / 入库 / 批次 / 队列 / 背压落盘 / 回放 / 坏帧）；
+- `/api/status` 1 s 一次，更新卡片底部状态行（在线设备数 / TCP 连接条数 / 帧 / 入库 / 批次 / 队列 / 背压落盘 / 回放 / 坏帧）；在线设备数按 `devices[]` 里 `online==1` 统计，`connections` 只是 TCP 连接条数，一条连接可承载多台设备；
 - SSE 断了 2 s 自动重连；主动「断开网关」不重连。
 
 ```bash

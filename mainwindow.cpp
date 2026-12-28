@@ -2088,13 +2088,27 @@ void MainWindow::onGatewaySample(int deviceId, qint64 ts, int val, bool alert)
     Q_UNUSED(alert);      // 告警详情在网关 /api/alerts 里，这里只画波形
 }
 
+namespace {
+// /api/status 的 connections 是 TCP 连接条数，不是设备数；
+// 在线设备数要看 devices[] 里 online==1 的槽位。
+int gatewayOnlineDevices(const QJsonObject &obj)
+{
+    int n = 0;
+    for (const QJsonValue &v : obj.value(QStringLiteral("devices")).toArray()) {
+        if (v.toObject().value(QStringLiteral("online")).toInt() != 0)
+            ++n;
+    }
+    return n;
+}
+} // namespace
+
 void MainWindow::onGatewayStatus(const QJsonObject &obj)
 {
     m_gwLastStatus = obj;
     m_gwLabelTimer->start();
     if (m_sourceIndex == 6)
         setConnectionUi(true, QStringLiteral("网关 在线%1/共%2")
-                                  .arg(obj.value(QStringLiteral("connections")).toInt())
+                                  .arg(gatewayOnlineDevices(obj))
                                   .arg(obj.value(QStringLiteral("devices")).toArray().size()));
     updateGatewayLabel();
 }
@@ -2124,10 +2138,11 @@ void MainWindow::updateGatewayLabel()
     const QJsonObject db = m_gwLastStatus.value(QStringLiteral("db")).toObject();
     const QJsonObject pend = m_gwLastStatus.value(QStringLiteral("pending")).toObject();
     m_gwStatus->setText(QStringLiteral(
-        "在线 %1/共 %2 台 · 帧 %3 · 处理 %4 · 入库 %5（%6 批） · 队列 工作%7/入库%8 · "
-        "背压落盘 %9 · 回放 %10 · 坏帧 %11")
-        .arg(m_gwLastStatus.value(QStringLiteral("connections")).toInt())
+        "在线 %1/共 %2 台 · 连接 %3 条 · 帧 %4 · 处理 %5 · 入库 %6（%7 批） · 队列 工作%8/入库%9 · "
+        "背压落盘 %10 · 回放 %11 · 坏帧 %12")
+        .arg(gatewayOnlineDevices(m_gwLastStatus))
         .arg(m_gwLastStatus.value(QStringLiteral("devices")).toArray().size())
+        .arg(m_gwLastStatus.value(QStringLiteral("connections")).toInt())
         .arg(m_gwLastStatus.value(QStringLiteral("frames")).toVariant().toLongLong())
         .arg(m_gwLastStatus.value(QStringLiteral("processed")).toVariant().toLongLong())
         .arg(db.value(QStringLiteral("rows")).toVariant().toLongLong())

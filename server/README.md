@@ -160,4 +160,4 @@ spill_records=195744  spill_replays=4  backpressure_drops=0
 7. **Release 下 `assert` 全被 `-DNDEBUG` 干掉**：测试统一用 `CHECK()` 宏，别用 `assert`。
 8. **`/api/stream` 的 hello 事件没有 `d/v` 字段**，客户端解析时必须跳过非样本事件。
 9. **SSE 是单消费者**（见上）。
-10. **`/api/status` 的 `devices` 是历史上出现过的所有槽位**，不代表在线；在线数看 `connections`。
+10. **`/api/status` 的字段别混**：`devices` 是历史上出现过的所有槽位（不代表在线），`connections` 是 TCP 连接条数（一条连接可承载多台设备），**在线设备数 = `devices[]` 中 `online==1` 的个数**。别把两个推流进程连到同一个网关推同一批 `device_id`，两条连接的序号各自递增交错，收端会判大量乱序。
